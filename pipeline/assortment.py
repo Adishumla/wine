@@ -13,7 +13,8 @@
 6. A store's list is the wines with a stock row there, plus the head's wines, plus its order-only wines, checked
    against the facet counts per assortment and per type. A gap gets that part of the store fetched directly (the
    phase 2 method: the one assortment and type that are off, else the assortments, else the whole store), within
-   MAX_CRAWL_PAGES, the stores whose last good list is oldest first. A
+   MAX_CRAWL_PAGES, oldest last-good list first. A complete narrow slice that still disagrees with the
+   head is retried at whole-assortment scope with its own count, within a separate page budget. A
    store that still doesn't add up keeps its previous list and date ("stale"), or, with no previous list, keeps
    today's with the status "incomplete"; either way the step reports it.
 7. Spot checks: SPOT_CHECKS stores that added up are fetched in full and compared, to measure how often a list
@@ -47,7 +48,8 @@ STORES_MAX_AGE = 86400
 RECENT_DAYS = 14  # the head reads launches this recent, since a new wine's stock rows can lag its launch
 SLICE_ABOVE = 600  # range assortments larger than this are fetched per type: fewer sort ties, fewer extra passes
 MAX_HEAD_PAGES = 10
-MAX_CRAWL_PAGES = 600  # first-pass pages of direct fetches per run (~5 min); stores beyond this go stale
+MAX_CRAWL_PAGES = 900  # first-pass pages of direct fetches per run; stores beyond this go stale
+MAX_REPAIR_PAGES = 360  # first-pass pages for widening confirmed narrow results (~3 min before extra sorts)
 SPOT_CHECKS = 2
 KEEP = ("productId", "productNumber", "productNameBold", "productNameThin", "producerName", "supplierName",
         "vintage", "country", "originLevel1", "originLevel2", "categoryLevel2", "categoryLevel3", "assortmentText",
@@ -209,7 +211,9 @@ def listing(h: dict, orders: dict | None, here: dict[str, list], products: dict[
         return (products.get(pid) or {}).get("categoryLevel2")
 
     on_pages = {_pid(p) for p in h["newest"]}
-    early = {pid for pid in here if _launch(products.get(pid) or {}) > today and pid not in on_pages
+    direct_members = {_pid(p) for out in crawls.values() for p in out["products"]}
+    early = {pid for pid in here if _launch(products.get(pid) or {}) > today
+             and pid not in on_pages and pid not in direct_members
              and assortment(pid) != ORDER_ONLY}
     if (None, None) in crawls:  # the whole store was fetched directly: that is the list
         out = crawls[(None, None)]
@@ -372,6 +376,30 @@ def fetch(http: Http) -> dict:
             return {}, {"gaps": {"head": [h["status"], None]}}
         return listing(h, orders.get(sid), inverted.get(sid, {}), products, crawls.get(sid, {}), today.isoformat())
 
+    # A complete narrow slice has its own count, but cannot validate the combined assortment against an
+    # earlier head. If that target has moved, widen only the affected assortment. Keep incomplete slices
+    # flagged instead of treating independently incomplete replies as interchangeable.
+    repair_budget = MAX_REPAIR_PAGES
+    repairs = []
+    for sid in chosen:
+        _, check = assemble(sid)
+        for (a, t), result in crawls[sid].items():
+            if a is None or t is None or not result["complete"] or a not in check["gaps"]:
+                continue
+            cost = crawl_pages(heads[sid], (a, None))
+            if cost <= repair_budget:
+                repairs.append((sid, a, t))
+                repair_budget -= cost
+    repaired = _pmap(lambda job: crawl(job[0], (job[1], None)), repairs)
+    add_new(out for out in repaired if out["complete"])
+    for (sid, a, t), out in zip(repairs, repaired):
+        if out["complete"]:
+            del crawls[sid][(a, t)]
+            crawls[sid][(a, None)] = out
+    if repairs:
+        lap("repairs")
+        print(f"fetch: {sum(o['complete'] for o in repaired)} of {len(repairs)} widened assortments complete", flush=True)
+
     # Spot checks: fetch a few stores that added up in full, and compare.
     rnd = random.Random(today.isoformat())
     ok = sorted(sid for sid in stores if sid not in gapped and heads[sid]["status"] == 200 and heads[sid]["doc_count"])
@@ -427,6 +455,7 @@ def fetch(http: Http) -> dict:
                    "in_no_store": sum(1 for pid in products if pid not in carried), "stock_404": len(gone),
                    "store_wine_pairs": sum(carried.values()), "gapped_stores": len(gapped),
                    "capped_stores": len(capped), "crawled_parts": sum(len(c) for c in crawls.values()),
+                   "repair_attempts": len(repairs), "repair_complete": sum(o["complete"] for o in repaired),
                    "rows_outside": sum(s.get("rows_outside") or 0 for s in out_stores.values())},
         "spot_checks": spot, "assortments": in_stores, "slices": slices, "store_info": info,
         "stores": out_stores, "wines": wines,
