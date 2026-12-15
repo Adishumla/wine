@@ -186,6 +186,51 @@ def test_early_rows_and_narrow_fetches() -> None:
     assert calls[f"store 1208 {FAST_A} Vitt vin"] > 0 and calls[f"store 1208 {FAST_A} None"] == 0
 
 
+def test_complete_narrow_slice_with_old_head_count() -> None:
+    code, _ = run_with()
+    assert code == 0
+    before = out()["stores"]["1208"]
+    white = BY_ID["10005"]
+    white["_rows"].discard("1208")
+    try:
+        # The complete white slice restores 10005 to the list (no stock), but the head's
+        # first-pass target is still one too high. The complete wider query supplies the correct target.
+        code, a = run_with(head_count_drift={"1208"})
+        repaired = a["stores"]["1208"]
+        assert code == 0 and repaired["status"] == "crawled" and not repaired["gaps"], repaired
+        assert repaired["checked_at"] > before["checked_at"]
+        assert listed("1208")["10005"] == [None, None]
+        assert a["counts"]["repair_attempts"] == a["counts"]["repair_complete"] == 1
+        assert calls[f"store 1208 {FAST_A} Vitt vin"] and calls[f"store 1208 {FAST_A} None"]
+
+        code, a = run_with(head_count_drift={"1208"}, incomplete_repair={"1208"})
+        stale = a["stores"]["1208"]
+        assert code == 1 and stale["status"] == "stale"
+        assert stale["wines"] == repaired["wines"] and stale["checked_at"] == repaired["checked_at"]
+        assert a["counts"]["repair_attempts"] == 1 and a["counts"]["repair_complete"] == 0
+
+        old = assortment.MAX_REPAIR_PAGES
+        assortment.MAX_REPAIR_PAGES = 0
+        try:
+            code, a = run_with(head_count_drift={"1208"})
+            assert code == 1 and a["stores"]["1208"]["status"] == "stale"
+            assert a["counts"]["repair_attempts"] == 0 and not calls[f"store 1208 {FAST_A} None"]
+        finally:
+            assortment.MAX_REPAIR_PAGES = old
+    finally:
+        white["_rows"].add("1208")
+
+
+def test_direct_listing_counts_a_future_wine_missing_from_the_head() -> None:
+    pid = "20030"
+    product = BY_ID[pid]
+    head = {"newest": [], "by_assortment": {FAST_A: 1}, "by_type": {"Rött vin": 1}, "doc_count": 1}
+    crawl = {"complete": True, "doc_count": 1, "unique": 1, "products": [product]}
+    listed, check = assortment.listing(head, None, {pid: [2, "A-30"]}, {pid: product},
+                                       {(FAST_A, "Rött vin"): crawl}, "2026-12-15")
+    assert listed == {pid: [2, "A-30"]} and not check["gaps"] and not check["early"]
+
+
 def test_build_offline() -> None:
     def no_network(req: httpx.Request) -> httpx.Response:
         raise AssertionError(f"build touched the network: {req.url}")
