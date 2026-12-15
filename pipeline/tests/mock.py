@@ -80,7 +80,7 @@ STORES = [
 knobs: dict = {"local_gap": True, "stock_fail": set(), "vivino_403": False,
                "head_fail": set(), "head_unstable": False, "facets_drop": {}, "order_extra": set(),
                "hidden_from_range": set(), "stock_404": set(), "stock_bad": set(), "algolia_500": False,
-               "photo_404": set()}
+               "photo_404": set(), "head_count_drift": set(), "incomplete_repair": set()}
 WEBP = b"RIFF\x1a\x00\x00\x00WEBPVP8 fake photo"
 CANARY = {"winery": "Sentinel Winery", "region": "Sentinelshire", "average": 4.37, "count": 424242,
           "body": "Sentinel body text"}  # Vivino-side values that must never reach a log (test_logs)
@@ -110,6 +110,13 @@ def search(q: dict) -> httpx.Response:
     if (sid == "0102" and q.get("assortmentText") == LOCAL and knobs["local_gap"]) or \
             (sid in knobs["order_extra"] and q.get("assortmentText") == ORDER):
         doc += 1  # says one more than it ever returns
+    if sid in knobs["head_count_drift"] and q.get("sortBy") == "ProductLaunchDate" and not q.get("assortmentText"):
+        # The head still counts a white wine since removed from the store's assortment.
+        doc += 1
+        by_a[FAST_A] += 1
+        types["Vitt vin"] += 1
+    if sid in knobs["incomplete_repair"] and q.get("assortmentText") == FAST_A and not q.get("categoryLevel2"):
+        doc += 1  # the wider search still cannot deliver everything it counts
     page = int(q["page"])
     ids = list(range((page - 1) * 30, min(page * 30, len(sel))))
     if not sid and q.get("categoryLevel2") == "Rött vin" and q.get("assortmentText") == FAST_A and q.get("sortBy") == "Name":
