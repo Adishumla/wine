@@ -24,7 +24,7 @@ Data from the build step (`pipeline/build.py`):
 | File | Size (27 Sep) | Holds |
 |---|---|---|
 | `wines.json` | 728 kB | 2,231 wines; countries, regions, grapes etc. as lookup tables; rating, count, adjusted rating and check date only for accept/override; `img` when the site has the photo; `val` (value, below) |
-| `avail/<store>.json` | 5–45 kB each, 454 stores | `[wine index, stock, shelf]`; stock `null` = in the assortment, no stock row yet (upcoming launch, order-only wine not delivered) |
+| `avail/<store>.json` | 5–45 kB each, 454 stores | `[product ID, stock, shelf]` inside a generation-tagged envelope; stock `null` = in the assortment, no stock row yet (upcoming launch, order-only wine not delivered) |
 | `stores.json` | 60 kB | id, name (street address when the alias is just the number), town, address, position, wine count, date its list was checked, `stale` (previous list kept) or `partial` (today's list, known incomplete) |
 | `meta.json` | – | schema, build time, counts, stock and rating dates, matcher version |
 | `img/<article>.webp` | ~2 kB each | 60 px bottle photos, copied by the nightly `photos` step (up to 1,500 a night, widely carried wines first) |
@@ -43,7 +43,7 @@ Rules the app keeps:
 - Default sort is the adjusted rating (n·r + m·C)/(n + m), C = 3.9, m = 100; ties by rating count, then name.
 - Volumes other than 750 ml are shown in the list: half bottles and boxes sit next to bottles.
 - Every store lists its full wine assortment. A store whose last fetch didn't add up shows its previous list with a note and that list's date, or, with no previous list, today's with a note that it may be incomplete.
-- A wine that hasn't launched yet shows "Arrives <date>", even when bottles are already in the store (they can't be sold before launch day), and doesn't count as in stock.
+- A wine that hasn't launched yet doesn't count as in stock. A verified start time uses the source timestamp; date-only entries say "Launches today · check time". The app clock uses Stockholm time and updates on reopen.
 - A likely match in a group of new wines that isn't hand-checked yet shows "no rating" ("Match not checked yet").
 - "Wrong match?" (for a wine with a rating) or "Know it on Vivino?" (without one) at the bottom of the detail opens a prefilled issue in the private repo (`meta.issues`, from the state checkout's git remote) in a new tab. The phone remembers the report (localStorage) and shows that wine without its rating at once, with an Undo, until a build lists the pairing in `meta.reported`; from then on the build shows it as reported, and later fixed or checked. Reports reach `state/` on the Mac: `python -m pipeline.run reports` (`pipeline/reports.py`).
 
@@ -51,3 +51,11 @@ Checked in the browser preview at 375 × 812 (27 Sep): store picker (search, rem
 
 Phase 5, checked in the preview at 375 × 812 (28 Sep): each quick pick and clearing it, the value sort, favourites and "Any of my stores" (stock summed, per-store rows in the detail), compare (favourites only: the preview has no location), photos in rows and detail, offline reload with the saved-data note, light and dark.
 Phase 6, checked in the preview (28 Sep): "Wrong match?" on a rated wine (the prefilled issue's URL, title and body, which `reports.parse` reads back), the rating hidden in the detail and the list at once, kept across a reload, Undo restoring it; "Know it on Vivino?" on a review-band wine.
+
+### Buying views and testing the ranking
+
+- **Buy today** opens the same Fynd ranking filtered to confirmed shelf stock at your selected store. It starts at 250 kr unless you already set a budget. Open a wine for up to two in-stock alternatives; format, style and price must be comparable. A store quantity does not verify the vintage on the shelf.
+- **Explore unrated** shows unrated bottles separately. Voluntary **Would buy again** and **Not my style** feedback stays in local browser storage and can move similar wines up in that view only, not change Fynd quality or stock.
+- **Use nearest store** only requests location on tap. Upcoming releases and store availability are not part of the wine's value score.
+- The nightly build computes the existing ranking once. If a valid saved or current ranking can't be loaded, the phone computes it lazily when Fynd is opened.
+- The challenger is shadow-only. Aggregate logs measure coverage and ranking overlap, not quality. For promotion, compare at least four separate release drops on blinded same-budget pairs (don't show which algorithm selected the bottle); track false positives, exact-vintage mix-ups, unranked coverage and independently justified preferences. Do not copy pooled crowd ratings into an exact-vintage field or invent scores for unrated wines. Do not enable collection or publication of any new third-party feed without permission.

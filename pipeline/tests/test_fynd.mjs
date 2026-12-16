@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 const source = await readFile(new URL('../../app/fynd.js', import.meta.url), 'utf8');
-const { assessCatalogue, inFyndScope } = await import('data:text/javascript,' + encodeURIComponent(source));
+const { assessCatalogue, inFyndScope, marketClock, launchPhase } = await import('data:text/javascript,' + encodeURIComponent(source));
 
 const wine = (id, diff={}) => ({art: String(id), viv:id, prod:'Producer '+id, title:'Wine '+id,
   price:199, vol:750, packaging:'Glass bottle', rating:3.8, count:150, sugar:.2, type:'Red',
@@ -25,11 +25,22 @@ assert.ok(Math.abs(assessCatalogue([{...a,price:201},...peers,b],2026).values().
 const generic=peers.map(p=>({...p,region:'Other',country:'Other'}));
 assert.equal(assessCatalogue([a,...generic],2026).get(a).state,'ranked');
 assert.equal(assessCatalogue([a,...peers.slice(0,4)],2026).get(a).state,'unscored');
-assert.equal(inFyndScope('all',missing,null,'2026-12-16'),true);
-assert.equal(inFyndScope('upcoming',missing,null,'2026-12-16'),true);
-assert.equal(inFyndScope('upcoming',a,null,'2026-12-16'),false);
+const dec16 = marketClock(Date.parse('2026-12-16T12:00:00Z'));
+const dec18 = marketClock(Date.parse('2026-12-18T12:00:00Z'));
+assert.equal(inFyndScope('all',missing,null,dec16),true);
+assert.equal(inFyndScope('upcoming',missing,null,dec16),true);
+assert.equal(inFyndScope('upcoming',a,null,dec16),false);
 for (const it of [{stock:4,uncertain:true},{stock:4,order:true},{stock:0},null])
-  assert.equal(inFyndScope('shelf',a,it,'2026-12-16'),false);
-assert.equal(inFyndScope('shelf',a,{stock:3},'2026-12-16'),true);
-assert.equal(inFyndScope('shelf',missing,{stock:3},'2026-12-18'),false);
+  assert.equal(inFyndScope('shelf',a,it,dec16),false);
+assert.equal(inFyndScope('shelf',a,{stock:3},dec16),true);
+assert.equal(inFyndScope('shelf',missing,{stock:3},dec18),false);
+const timed = {...missing, launchAt:'2026-12-18T10:00:00+01:00'};
+const before = marketClock(Date.parse('2026-12-18T08:59:00Z'));
+const after = marketClock(Date.parse('2026-12-18T09:00:00Z'));
+assert.equal(launchPhase(missing, after), 'today-unknown');
+assert.equal(inFyndScope('upcoming', timed, null, before), true);
+assert.equal(inFyndScope('shelf', timed, {stock:3}, before), false);
+assert.equal(inFyndScope('upcoming', timed, null, after), false);
+assert.equal(inFyndScope('shelf', timed, {stock:3}, after), true);
+assert.equal(marketClock(Date.parse('2026-12-17T23:20:00Z')).today, '2026-12-18');
 console.log('Full-catalog Fynd scoring and scope tests passed');

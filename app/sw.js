@@ -1,13 +1,11 @@
-// Offline support: the app shell and the data files come from the cache when the network fails, and bottle
-// photos on this site are kept once seen. Behind Cloudflare Access an expired session answers with a redirect to
+// Offline support: shell and bottle photos. data.js validates and saves complete, versioned data snapshots. Behind Cloudflare Access an expired session answers with a redirect to
 // the login page: that must reach the browser as it is, and never be cached as the app or as data.
 
 const VERSION = '__VERSION__'; // stamped at deploy, so every deploy installs a fresh shell
 const DEV = VERSION.startsWith('__');
 const SHELL = `shell-${VERSION}`;
-const DATA = 'data';
 const PHOTOS = 'photos';
-const SHELL_FILES = ['index.html', 'app.js', 'data.js', 'vlist.js', 'fynd.js', 'style.css', 'manifest.webmanifest',
+const SHELL_FILES = ['index.html', 'app.js', 'data.js', 'vlist.js', 'fynd.js', 'buy.js', 'style.css', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/apple-touch-icon.png'];
 
 // Only a plain same-origin 200 is the real thing; a redirect (to the Access login) or an error is not.
@@ -27,7 +25,7 @@ self.addEventListener('install', event => {
 
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
-    for (const k of await caches.keys()) if (![SHELL, DATA, PHOTOS].includes(k)) await caches.delete(k);
+    for (const k of await caches.keys()) if (![SHELL, PHOTOS, 'wine-snapshot-v2'].includes(k)) await caches.delete(k);
     await self.clients.claim();
   })());
 });
@@ -45,7 +43,7 @@ async function networkFirst(request, cacheName, key) {
   try {
     const r = await fetch(request);
     if (good(r)) {
-      (await caches.open(cacheName)).put(key, r.clone());
+      await (await caches.open(cacheName)).put(key, r.clone());
       return r;
     }
     return (await fromCache(cacheName, key)) ?? r; // e.g. signed out: saved data if there is any
@@ -77,6 +75,7 @@ self.addEventListener('fetch', event => {
     return;
   }
   const path = url.pathname.slice(new URL(self.registration.scope).pathname.length);
+  // data.js looks after JSON: do not independently fall back to old data files here.
   if (path.startsWith('data/img/')) {
     event.respondWith((async () => {
       const cache = await caches.open(PHOTOS);
@@ -86,8 +85,6 @@ self.addEventListener('fetch', event => {
       if (good(r)) cache.put(req, r.clone());
       return r;
     })());
-  } else if (path.startsWith('data/')) {
-    event.respondWith(networkFirst(req, DATA, path));
   } else if (SHELL_FILES.includes(path)) {
     // Shell: the saved set, which a deploy replaces as a whole (a new VERSION installs a new worker), so old and
     // new files never mix. Unstamped (local development): the network first.
