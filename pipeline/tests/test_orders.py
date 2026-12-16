@@ -67,8 +67,8 @@ def test_build_has_the_order_only_list() -> None:
     app = DATA / "app"
     wines = [expand(w) for w in json.loads((app / "wines.json").read_text())["wines"]]
     by_id = {w["id"]: (i, w) for i, w in enumerate(wines)}
-    lst = json.loads((app / "avail" / "orders.json").read_text())
-    assert sorted(wines[i]["id"] for i, _, _ in lst) == sorted(ORDER_RANGE)
+    lst = json.loads((app / "avail" / "orders.json").read_text())["rows"]
+    assert sorted(pid for pid, _, _ in lst) == sorted(ORDER_RANGE)
     assert all(stock is None and shelf is None for _, stock, shelf in lst)
     meta = json.loads((app / "meta.json").read_text())
     store = store_wines()
@@ -78,7 +78,7 @@ def test_build_has_the_order_only_list() -> None:
     # The order-only group isn't audited yet: its accepts carry no rating.
     assert {w["band"] for w in only} <= {"unchecked", "review", "reject"} and not any(w["rat"] for w in only)
     assert all(w["ns"] == 0 for w in only)
-    assert not any("orders" == s["id"] for s in json.loads((app / "stores.json").read_text()))
+    assert not any("orders" == s["id"] for s in json.loads((app / "stores.json").read_text())["stores"])
 
 
 if __name__ == "__main__":

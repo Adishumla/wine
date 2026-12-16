@@ -10,14 +10,14 @@ Outputs (gitignored, they hold Vivino ratings):
   (report.py), or a match checked right by hand (band "checked" when the matcher only had it in review); any
   other accept goes out as band "unchecked", with no rating. A match reported wrong and not fixed yet is band
   "reported", with no rating.
-- avail/<storeId>.json: [wine index, stock, shelf] for every wine the store carries, so a phone downloads one
+- avail/<storeId>.json: [stable product ID, stock, shelf] for every wine the store carries, so a phone downloads one
   store (tens of kB), not all of them. Stock null = in the store's assortment but no stock row yet (upcoming
   launches, order-only wines not delivered). avail/orders.json: every wine in the order-only range, the
   store picker's "Order only" (no stock or shelf: ordered to any store).
 - stores.json: id, name, town, address, position, wine count, and the date its list was checked; "stale" when
   the last fetch didn't add up and the store kept its previous list, "partial" when there was no previous list
   and today's is known to be incomplete.
-- meta.json: schema version, build time, counts, rating and stock dates, and where "Wrong match?" files its
+- meta.json: schema and generation shared by all files, build time, counts, stock/rating dates, and where "Wrong match?" files its
   report: new issues in this private repo (from the state checkout's git remote).
 """
 
@@ -25,14 +25,16 @@ from __future__ import annotations
 
 import collections
 import json
+import re
 import time
+import uuid
 
 from . import orders, state
 from .assortment import OUT
 from .net import DATA, load_json
 from .report import group_of, groups
 
-SCHEMA = 1
+SCHEMA = 2
 PRIOR_MEAN = 3.9  # C: in-store median rating
 PRIOR_WEIGHT = 100  # m: ratings worth of pull toward C
 RATED_BANDS = ("accept", "override", "checked")
@@ -73,7 +75,7 @@ def values(wines: list[dict]) -> None:
 # A wine row leaves out fields at these values (most of the order-only range has no match, rating or photo yet);
 # expand() and the app's data.js put them back. Whole-number floats are written as integers (750.0 -> 750).
 ROW_DEFAULTS = {"thin": None, "prod": None, "vint": None, "abv": None, "sugar": None, "r": None, "st": None, "g": [],
-                "org": 0, "new": None, "viv": None, "band": "", "rat": None, "cnt": None, "adj": None, "rchk": None,
+                "org": 0, "new": None, "launch_at": None, "viv": None, "band": "", "rat": None, "cnt": None, "adj": None, "rchk": None,
                 "ns": 0, "img": 0}
 
 
@@ -108,6 +110,12 @@ def store_name(s: dict) -> str:
     return alias if alias and not alias.isdigit() else (s.get("address") or str(s["siteId"]))
 
 
+def launch_at(raw: str) -> str | None:
+    """Keep a source-provided, timezone-qualified launch time; midnight placeholders are date-only."""
+    m = re.fullmatch(r"\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", raw)
+    return raw if m and m.groups() != ("00", "00", "00") else None
+
+
 def build() -> dict:
     src = load_json(OUT)
     matches = state.matches()
@@ -118,7 +126,7 @@ def build() -> dict:
     ratings = load_json("ratings.json") if (DATA / "ratings.json").exists() else {}
     looks = {k: Lookup() for k in ("country", "region", "type", "style", "grape", "assortment", "packaging")}
 
-    wines, index = [], {}
+    wines, product_ids = [], set()
     for pid, p in orders.catalog().items():
         art = str(p["productNumber"])
         m = matches.get(art, {})
@@ -140,7 +148,9 @@ def build() -> dict:
         avg = rating["average"] if rating and rating.get("average") else None  # 0 means below Vivino's threshold
         count = rating["count"] if rating else None
         region = " / ".join(x for x in (p.get("originLevel1"), p.get("originLevel2")) if x)
-        index[pid] = len(wines)
+        pid = str(pid)
+        product_ids.add(pid)
+        launch = p.get("productLaunchDate") or ""
         wines.append({
             "id": pid, "art": art, "name": p.get("productNameBold") or "", "thin": p.get("productNameThin"),
             "prod": p.get("producerName"), "vint": p.get("vintage"), "price": p.get("price"), "vol": p.get("volume"),
@@ -148,17 +158,18 @@ def build() -> dict:
             "c": looks["country"](p.get("country")), "r": looks["region"](region), "ty": looks["type"](p.get("categoryLevel2")),
             "st": looks["style"](p.get("categoryLevel3")), "g": [looks["grape"](g) for g in p.get("grapes") or [] if g],
             "as": looks["assortment"](p.get("assortmentText")), "pk": looks["packaging"](p.get("packagingLevel1")),
-            "org": 1 if p.get("isOrganic") else 0, "new": (p.get("productLaunchDate") or "")[:10] or None,
+            "org": 1 if p.get("isOrganic") else 0, "new": launch[:10] or None,
+            "launch_at": launch_at(launch),
             "viv": int(vid) if vid else None, "band": band,
             "rat": avg, "cnt": count, "adj": adjusted(avg, count) if avg and count else None,
             "rchk": rating.get("checked_at") if rating else None, "ns": p.get("ns"),
             "img": 1 if (DATA / "app" / "img" / f"{pid}.webp").exists() else 0,  # a copy on the site (photos.py)
         })
 
-    avail = {sid: [[index[pid], stock, shelf] for pid, stock, shelf in s["wines"] if pid in index]
+    avail = {sid: [[str(pid), stock, shelf] for pid, stock, shelf in s["wines"] if str(pid) in product_ids]
              for sid, s in src["stores"].items()}
     order_range = orders.wines()
-    avail["orders"] = [[index[pid], None, None] for pid in order_range if pid in index]
+    avail["orders"] = [[str(pid), None, None] for pid in order_range if str(pid) in product_ids]
     lists = src["stores"]
     stores = [{"id": str(s["siteId"]), "name": store_name(s),
                "town": (s.get("city") or "").title(), "address": s.get("address"),
@@ -171,7 +182,8 @@ def build() -> dict:
     rated = [w for w in wines if w["rat"]]
     checked = sorted(w["rchk"] for w in wines if w["rchk"])
     bands = collections.Counter(w["band"] for w in wines)
-    meta = {"schema": SCHEMA, "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    version = {"schema": SCHEMA, "generation": uuid.uuid4().hex}
+    meta = {**version, "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "wines": len(wines), "rated": len(rated), "bands": dict(bands), "stores": len(stores),
             "stores_with_wines": sum(1 for s in stores if s["wines"]),
             "stores_stale": sum(1 for s in stores if s.get("stale") or s.get("partial")),
@@ -191,10 +203,11 @@ def build() -> dict:
     for old in (out / "avail").glob("*.json"):
         if old.stem not in active | {"orders"}:
             old.unlink()
-    files = {f"avail/{sid}.json": avail.get(sid, []) for sid in active | {"orders"}}
-    files |= {"wines.json": {"schema": SCHEMA, "lookups": {k: v.values for k, v in looks.items()},
+    files = {f"avail/{sid}.json": {**version, "store": sid, "rows": avail.get(sid, [])}
+             for sid in active | {"orders"}}
+    files |= {"wines.json": {**version, "lookups": {k: v.values for k, v in looks.items()},
                              "wines": [compact(w) for w in wines]},
-              "stores.json": stores, "meta.json": meta}  # meta last: its build time marks a complete build
+              "stores.json": {**version, "stores": stores}, "meta.json": meta}  # publish manifest last
     for name, data in files.items():
         tmp = out / (name + ".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))

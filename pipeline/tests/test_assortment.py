@@ -289,16 +289,20 @@ def test_build_offline() -> None:
     assert rows["10000"]["rat"] == 4.1 and rows["10000"]["adj"] == round((500 * 4.1 + 100 * 3.9) / 600, 3)
     assert rows["10002"]["rat"] is None and rows["10002"]["band"] == "review"  # not confirmed: no rating
     assert rows["10004"]["band"] == "" and rows["10000"]["ns"] == 4
-    hansa = json.loads((app / "avail" / "1208.json").read_text())
-    by_id = {w["wines"][i]["id"]: (stock, shelf) for i, stock, shelf in hansa}
+    hansa_file = json.loads((app / "avail" / "1208.json").read_text())
+    hansa = hansa_file["rows"]
+    by_id = {pid: (stock, shelf) for pid, stock, shelf in hansa}
     assert len(hansa) == 70 + 32 + 14 + 11 and by_id["20000"] == (None, None) and by_id["10001"] == (6, "A-01")
-    assert json.loads((app / "avail" / "0400.json").read_text()) == []
-    stores = {s["id"]: s for s in json.loads((app / "stores.json").read_text())}
+    assert json.loads((app / "avail" / "0400.json").read_text())["rows"] == []
+    directory = json.loads((app / "stores.json").read_text())
+    stores = {s["id"]: s for s in directory["stores"]}
     assert set(stores) == {"1208", "0102", "0615", "0311", "0400"} and not (app / "avail" / "0999.json").exists()
     assert stores["0102"].get("stale") and not stores["1208"].get("stale") and stores["1208"]["wines"] == len(hansa)
     assert stores["0615"]["name"] == "Storgatan 1" and stores["1208"]["town"] == "Malmö" and stores["1208"]["chk"]
     meta = json.loads((app / "meta.json").read_text())
     assert meta["stores_stale"] == 1 and meta["wines"] == len(rows) and "source_store" not in meta
+    assert hansa_file["store"] == "1208" and len(meta["generation"]) == 32
+    assert all(f["schema"] == 2 and f["generation"] == meta["generation"] for f in (hansa_file, directory, w))
     with (STATE / "matches.csv").open(newline="") as f:
         assert "4.1" not in f.read()  # tracked state holds no ratings
     assert list(csv.reader((STATE / "matches.csv").open()))[0][0] == "article"

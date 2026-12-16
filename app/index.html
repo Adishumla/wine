@@ -28,12 +28,14 @@
              autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-label="Search wines">
     </div>
     <div class="chips" aria-label="Wine views">
+      <button id="buy-today" class="chip" type="button" aria-pressed="false">Buy today</button>
       <button id="fynd-switch" class="chip" type="button" aria-pressed="false">Fynd</button>
     </div>
     <div id="fynd-scopes" class="chips" role="group" aria-label="Fynd availability" hidden>
       <button class="chip" type="button" data-fynd-scope="all" aria-pressed="true">All wines</button>
       <button class="chip" type="button" data-fynd-scope="shelf" aria-pressed="false">At my store</button>
       <button class="chip" type="button" data-fynd-scope="upcoming" aria-pressed="false">Upcoming</button>
+      <button class="chip" type="button" data-fynd-scope="explore" aria-pressed="false">Explore unrated</button>
     </div>
     <div id="quick" class="chips quick" role="toolbar" aria-label="Quick picks"></div>
     <div class="chips" role="toolbar" aria-label="Filters and sort">
@@ -52,8 +54,10 @@
       <label class="chip sel"><span class="sr">Min rating</span><select id="rating" data-key="rating"></select></label>
       <label class="chip sel"><span class="sr">Min ratings count</span><select id="count" data-key="count"></select></label>
       <label class="chip sel"><span class="sr">Country</span><select id="country" data-key="country"></select></label>
+      <label class="chip sel"><span class="sr">Style</span><select id="style" data-key="style"></select></label>
       <button class="chip tog" type="button" data-key="rated" aria-pressed="false">Rated</button>
       <button class="chip tog" type="button" data-key="organic" aria-pressed="false">Organic</button>
+      <button class="chip tog" type="button" data-key="limited" aria-pressed="false">Tillfälligt</button>
       <button id="reset" class="chip reset" type="button" hidden>Reset</button>
     </div>
     <div class="summary"><span id="summary" aria-live="polite">Loading…</span><span id="fresh" class="fresh"></span></div>
@@ -88,6 +92,8 @@
       </div>
       <input id="store-q" type="search" placeholder="Store, street or town" autocomplete="off" autocorrect="off"
              autocapitalize="off" spellcheck="false" aria-label="Search stores">
+      <button id="nearest-store" class="compare-btn" type="button">Use nearest store</button>
+      <p class="meta" role="status" id="store-locate-status"></p>
       <button id="compare-btn" class="compare-btn" type="button">Compare stores for your filters</button>
       <div id="store-list" class="store-list"></div>
       <p id="store-meta" class="meta"></p>

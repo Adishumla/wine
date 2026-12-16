@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import { alternatives, tasteFit, wineKey } from '../../app/buy.js';
+const wine = (art, extra={}) => ({art,name:'Wine '+art,prod:'Producer '+art,vint:2020,country:'Spain',region:'Rioja',type:'Red',style:'Spicy',grapes:['Tempranillo'],price:190,vol:750,packaging:'Bottle',sugar:.3,...extra});
+const a=wine('1');
+const shelf=(w,x) => x.stock>0&&!x.uncertain&&!x.order;
+const it=(w,extra={})=>({w,stock:4,...extra});
+const rows=[it(a),it(wine('2',{price:195})),it(wine('3',{price:185})),it(wine('4',{price:180}),{uncertain:true}),it(wine('5',{sugar:5})),it(wine('6',{vol:3000})),it(wine('7'),{order:true}),it(wine('8',{price:240})),it(wine('9',{style:'Sweet'}))];
+assert.deepEqual(alternatives(a,rows,{year:2026,maxPrice:200,onShelf:shelf}).map(x=>x.it.w.art),['2','3']);
+assert.deepEqual(alternatives(a,rows,{year:2026,maxPrice:189,onShelf:shelf}).map(x=>x.it.w.art),['3']);
+assert.notEqual(wineKey(a),wineKey({...a,vint:2021}));
+assert.equal(tasteFit(wine('3'),[{w:a,vote:'again'}],2026).title,a.name);
+assert.equal(tasteFit(wine('3'),[{w:a,vote:'again'},{w:wine('2'),vote:'not-style'}],2026),null);
+assert.equal(tasteFit(wine('3',{sugar:6}),[{w:a,vote:'again'}],2026),null);
+assert.equal(tasteFit(a,[{w:a,vote:'again'}],2026),null);
+console.log('Buying choices: 7 tests passed');

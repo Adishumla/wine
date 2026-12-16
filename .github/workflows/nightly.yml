@@ -232,9 +232,18 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Precompute Fynd and shadow-test the challenger
+        if: always() && steps.build.outcome == 'success'
+        id: fynd
+        run: |
+          for test in value fynd buy fynd_shadow snapshot; do
+            node "pipeline/tests/test_${test}.mjs"
+          done
+          node pipeline/build_fynd.mjs data/app
+
       - name: Deploy behind Cloudflare Access
         id: deploy
-        if: always() && steps.build.outcome == 'success'
+        if: always() && steps.build.outcome == 'success' && steps.fynd.outcome == 'success'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
@@ -254,7 +263,7 @@ jobs:
             fetch=${{ steps.fetch.outcome }} orders=${{ steps.orders.outcome }} photos=${{ steps.photos.outcome }}
             match=${{ steps.match.outcome }}
             refresh=${{ steps.refresh.outcome }}
-            build=${{ steps.build.outcome }} commit=${{ steps.commit.outcome }} deploy=${{ steps.deploy.outcome }}
+            build=${{ steps.build.outcome }} commit=${{ steps.commit.outcome }} fynd=${{ steps.fynd.outcome }} deploy=${{ steps.deploy.outcome }}
         run: |
           echo "$OUTCOMES"
           case "$OUTCOMES" in *failure*|*cancelled*) echo "::error::$OUTCOMES"; exit 1;; esac

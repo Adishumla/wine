@@ -99,8 +99,24 @@ export function assessCatalogue(wines, year = new Date().getFullYear()) {
   return result;
 }
 
-export function inFyndScope(scope, w, it, today) {
-  if (scope === 'upcoming') return !!w.launched && w.launched >= today;
-  if (scope === 'shelf') return !!it && !it.order && !it.uncertain && it.stock > 0 && (!w.launched || w.launched < today);
+const swedishDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Stockholm' });
+
+export function marketClock(now = Date.now()) {
+  return { now, today: swedishDate.format(new Date(now)) };
+}
+
+export function launchPhase(w, clock = marketClock()) {
+  const { today, now } = clock;
+  const instant = w.launchAt ? Date.parse(w.launchAt) : NaN;
+  if (Number.isFinite(instant)) return now < instant ? 'upcoming' : 'active';
+  if (w.launched && w.launched >= today) return w.launched === today ? 'today-unknown' : 'upcoming';
+  return 'active';
+}
+
+export function inFyndScope(scope, w, it, clock) {
+  const phase = launchPhase(w, clock);
+  if (scope === 'upcoming') return phase !== 'active';
+  // Without a release hour, day-of stock can be a delivery ahead of the start. Don't call it on sale.
+  if (scope === 'shelf') return phase === 'active' && !!it && !it.order && !it.uncertain && it.stock > 0;
   return true;
 }

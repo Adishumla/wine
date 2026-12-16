@@ -1,15 +1,16 @@
 // Wine by Store: pick a Systembolaget store, filter and sort its wines by Vivino rating.
 // A rating shows only for an accepted or hand-set match; anything else is "no rating", never a guess.
 
-import { loadAll, loadStore, norm, status } from './data.js';
+import { loadAll, loadStore, loadSidecar, norm, status } from './data.js';
 import { VList } from './vlist.js';
-import { assessCatalogue, inFyndScope } from './fynd.js';
+import { assessCatalogue, inFyndScope, launchPhase, marketClock } from './fynd.js';
+import { alternatives, tasteFit, wineKey } from './buy.js';
 
 const $ = s => document.querySelector(s);
 const ROW_H = 76;
 const RATED = new Set(['accept', 'override', 'checked']);
-const DEFAULTS = { q: '', sort: 'adj', type: '', price: 0, rating: 0, count: 0, country: '', stock: true, rated: false,
-  organic: false, newdays: 0, gems: false, fynd: false };
+const DEFAULTS = { q: '', sort: 'adj', type: '', price: 0, rating: 0, count: 0, country: '', style: '', stock: true, rated: false,
+  organic: false, limited: false, newdays: 0, gems: false, fynd: false };
 const PRICES = [80, 100, 125, 150, 200, 250, 300, 400, 500, 750, 1000];
 const RATINGS = [3.5, 3.7, 3.8, 3.9, 4.0, 4.1, 4.2, 4.4];
 const COUNTS = [25, 100, 500, 1000, 5000, 10000];
@@ -28,7 +29,8 @@ const PRESETS = [
 const nf = new Intl.NumberFormat('sv-SE');
 const nf1 = new Intl.NumberFormat('sv-SE', { maximumFractionDigits: 1 });
 const dateFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
-const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Stockholm' }).format(new Date());
+let clock = marketClock();
+let today = clock.today;
 
 const store = {
   get(k) { try { return JSON.parse(localStorage.getItem(`wine.${k}`)); } catch { return null; } },
@@ -40,7 +42,14 @@ const S = { wines: [], stores: [], meta: {}, storeId: null, items: [], orders: {
 S.fyndScope = 'all';
 S.fyndRank = [];
 S.fyndEvidence = new Map();
-const FYNDS = ['all', 'shelf', 'upcoming'];
+const FYNDS = ['all', 'shelf', 'upcoming', 'explore'];
+S.taste = store.get('taste.v1') || {};
+S.shelfItems = new Map();
+S.fyndReady = false;
+S.fyndPending = null;
+S.catalogReady = false;
+const tasteExamples = () => S.wines.flatMap(w => S.taste[wineKey(w)] ? [{w, vote:S.taste[wineKey(w)]}] : []);
+const yearNow = () => Number(today.slice(0,4));
 const saveFavs = () => store.set('favs', [...S.favs]);
 
 // "Wrong match?" files a prefilled issue in the private repo (meta.issues). The phone remembers the report and
@@ -98,7 +107,7 @@ const uncertainStore = s => !!(s?.stale || s?.partial || status.saved ||
   (s?.chk && s.chk.slice(0, 10) < daysAgo(1)));
 const storeName = id => (id === MINE ? 'Any of my stores' : id === ORDERS ? 'Order only'
   : S.stores.find(s => s.id === id)?.name ?? id);
-const daysAgo = n => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
+const daysAgo = n => new Date(Date.parse(`${today}T12:00:00Z`) - n * 864e5).toISOString().slice(0, 10);
 const km = (lat1, lng1, lat2, lng2) => {
   const r = Math.PI / 180, x = (lng2 - lng1) * r * Math.cos(((lat1 + lat2) / 2) * r), y = (lat2 - lat1) * r;
   return 6371 * Math.hypot(x, y);
@@ -113,12 +122,12 @@ const sbUrl = w => `https://www.systembolaget.se/produkt/vin/${norm(w.name).repl
 const shortDate = t => t.slice(5).replace(/^(\d\d)-(\d\d)/, (_, mo, d) => `${+d}/${+mo}`); // "2026-09-27 21:10" -> "27/9 21:10"
 
 // Not launched yet: "arrives", even when bottles are already in the store (they can't be sold before launch day).
-const upcoming = it => it.w.launched > today;
+const upcoming = it => launchPhase(it.w, clock) !== 'active';
 const inStock = it => (it.order || it.stock > 0) && !upcoming(it); // an order wine counts as available
 function stockText(it) {
-  if (it.fynd && it.w.launched && it.w.launched >= today) return 'Launch ' + date(it.w.launched).replace(/ \d{4}$/, '');
-  if (it.fynd && it.elsewhere && !it.order) return 'Check store availability';
+  if (launchPhase(it.w, clock) === 'today-unknown') return 'Launches today · check time';
   if (upcoming(it)) return `Arrives ${date(it.w.launched).replace(/ \d{4}$/, '')}`;
+  if (it.fynd && it.elsewhere && !it.order) return 'Check store availability';
   if (it.order) return it.w.stores ? `Order · on shelves in ${nf.format(it.w.stores)}` : 'Order to any store';
   if (it.uncertain) return it.stock == null ? 'Stock unconfirmed' : it.stock > 0
     ? `${nf.format(it.stock)} last seen in stock` : 'Last seen sold out';
@@ -162,8 +171,10 @@ function passes(it, f, toks) {
   if (f.stock && !inStock(it)) return false;
   if (f.rated && w.rating == null) return false;
   if (f.organic && !w.organic) return false;
+  if (f.limited && !norm(w.assortment).startsWith('tillfalligt')) return false;
   if (f.type && w.type !== f.type) return false;
   if (f.country && w.country !== f.country) return false;
+  if (f.style && w.style !== f.style) return false;
   if (f.price && !(w.price <= f.price)) return false;
   if (f.rating && !(w.rating >= f.rating)) return false;
   if (f.count && !(w.count >= f.count)) return false;
@@ -172,8 +183,9 @@ function passes(it, f, toks) {
   return !toks.length || toks.every(t => w.hay.includes(t));
 }
 
-function refreshFynd() {
-  S.fyndEvidence = assessCatalogue(S.wines, Number(today.slice(0, 4)));
+function refreshFynd(rows) {
+  S.fyndEvidence = rows ? new Map(S.wines.map(w => [w, rows[wineKey(w)]])) : assessCatalogue(S.wines, yearNow());
+  S.fyndReady = true;
   S.fyndRank = [...S.wines].sort((a,b) => {
     const ea = S.fyndEvidence.get(a), eb = S.fyndEvidence.get(b);
     const group = e => e.state === 'promising' ? 0 : e.state === 'ranked' ? 1 : 2;
@@ -181,24 +193,67 @@ function refreshFynd() {
   });
 }
 
-function fyndItems() {
-  const local = new Map(S.items.map(it => [it.w.i,it]));
-  return S.fyndRank.flatMap(w => {
-    const it = local.get(w.i);
-    if (!inFyndScope(S.fyndScope, w, it, today)) return [];
-    return [{ ...(it || { w, stock:null, shelf:null, order:w.assortment === 'Ordervaror' }),
-      fynd:true, elsewhere:!it || !!it.order }];
+function ensureFynd() {
+  if (!S.catalogReady || S.fyndReady || S.fyndPending) return;
+  S.fyndPending = (async () => {
+    let rows = null;
+    if (!S.wines.some(w => w.saved)) {
+      try {
+        const d = await loadSidecar('fynd');
+        const ok = d?.schema === 1 && d.year === yearNow() && d.rows &&
+          S.wines.every(w => {
+            const e = d.rows[wineKey(w)];
+            return e?.state === 'unscored' && typeof e.reason === 'string'
+              || ['ranked','promising'].includes(e?.state) && Number.isFinite(e.edge) && Number.isFinite(e.median);
+          });
+        if (ok && !S.wines.some(w => w.saved)) rows = d.rows;
+      } catch { /* older or offline build: compute locally only when Fynd is opened */ }
+    }
+    if (!S.fyndReady) refreshFynd(rows);
+  })().catch(() => {
+    if (S.f.fynd) $('#summary').textContent = 'Could not load Fynd.';
+  }).finally(() => {
+    S.fyndPending = null;
+    if (S.f.fynd && S.fyndReady) apply({keepScroll:true});
   });
+}
+
+function* fyndItems(filters, toks) {
+  const local = S.shelfItems;
+  const explore = S.fyndScope === 'explore';
+  const examples = explore ? tasteExamples() : [];
+  const matches = explore ? [] : null;
+  for (const w of S.fyndRank) {
+    if (!passes({w}, filters, toks)) continue; // filter before constructing visible rows
+    if (explore && (w.rating != null || S.taste[wineKey(w)])) continue;
+    const it = local.get(w.i);
+    if (!inFyndScope(S.fyndScope, w, it, clock)) continue;
+    const row = { ...(it || {w, stock:null, shelf:null, order:w.assortment === 'Ordervaror'}),
+      fynd:true, elsewhere:!it || !!it.order };
+    if (!explore) { yield row; continue; }
+    row.taste = examples.length ? tasteFit(w, examples, yearNow()) : null;
+    matches.push(row);
+  }
+  if (explore) yield* matches.sort((a,b) => (b.taste?.score ?? 0)-(a.taste?.score ?? 0) || a.w.rank-b.w.rank);
 }
 
 function apply({ keepScroll = false } = {}) {
   const f = S.f;
+  if (f.fynd && !S.fyndReady) {
+    list.setItems([]);
+    $('#summary').textContent = 'Loading Fynd…';
+    $('#empty').hidden = true;
+    syncControls();
+    ensureFynd();
+    store.set('filters', {...f,q:''});
+    return;
+  }
   const toks = norm(f.q).split(/\s+/).filter(Boolean);
   const out = [];
   let rated = 0, evaluated = 0;
-  const filters = f.fynd ? { ...f, stock:false, newdays:0 } : f;
-  for (const it of f.fynd ? fyndItems() : order(f.sort)) {
-    if (!passes(it, filters, toks)) continue;
+  const filters = f.fynd ? { ...f, stock:false, newdays:0, ...(S.fyndScope === 'explore' ? {rated:false,rating:0,count:0} : {}) } : f;
+  for (const it of f.fynd ? fyndItems(filters,toks) : order(f.sort)) {
+    if (!f.fynd && !passes(it, filters, toks)) continue;
     out.push(it);
     if (it.w.rating != null) rated++;
     if (f.fynd && S.fyndEvidence.get(it.w)?.state !== 'unscored') evaluated++;
@@ -209,6 +264,9 @@ function apply({ keepScroll = false } = {}) {
   $('#summary').textContent = f.fynd ? `${wineCount} · ${nf.format(evaluated)} ranked`
     : S.storeId ? `${wineCount} · ${nf.format(rated)} rated` : '';
   $('#fynd-note').hidden = !f.fynd;
+  $('#fynd-note').textContent = S.fyndScope === 'explore'
+    ? 'Unrated bottles, not quality picks. Mark a wine Would buy again to see similar styles first. Taste stays on this device.'
+    : 'Fynd compares the whole catalogue. Promising value means better rated than similar wines at a similar price. Ratings may span vintages; wines without enough evidence are listed but not ranked.';
   $('#empty').hidden = out.length > 0 || (!S.storeId && !f.fynd);
   $('#empty-text').textContent = f.fynd && S.fyndScope === 'shelf'
     ? 'No confirmed shelf matches in the latest store snapshot.' : 'No wines match.';
@@ -235,9 +293,10 @@ function countBy(key) {
 }
 
 function buildOptions() {
-  const types = countBy('type'), countries = countBy('country');
+  const types = countBy('type'), countries = countBy('country'), styles = countBy('style');
   options($('#type'), [['', 'All types'], ...types.map(([t, n]) => [t, `${t} (${n})`])], S.f.type);
   options($('#country'), [['', 'All countries'], ...countries.map(([c, n]) => [c, `${c} (${n})`])], S.f.country);
+  options($('#style'), [['', 'All styles'], ...styles.map(([t, n]) => [t, `${t} (${n})`])], S.f.style);
   options($('#price'), [[0, 'Any price'], ...PRICES.map(p => [p, `Up to ${nf.format(p)} kr`])], S.f.price);
   options($('#rating'), [[0, 'Any rating'], ...RATINGS.map(r => [r, `★ ${r.toFixed(1)}+`])], S.f.rating);
   options($('#count'), [[0, 'Any no. of ratings'], ...COUNTS.map(c => [c, `${nf.format(c)}+ ratings`])], S.f.count);
@@ -248,6 +307,10 @@ function syncControls() {
   $('#fynd-switch').setAttribute('aria-pressed', String(S.f.fynd));
   $('#fynd-scopes').hidden = !S.f.fynd;
   $('#quick').hidden = S.f.fynd;
+  $('#buy-today').setAttribute('aria-pressed',String(S.f.fynd && S.fyndScope === 'shelf'));
+  const explore = S.f.fynd && S.fyndScope === 'explore';
+  for (const key of ['rating','count']) $('#'+key).closest('label').hidden = explore;
+  $('button[data-key=rated]').hidden = explore;
   $('#sort').closest('label').hidden = S.f.fynd;
   $('button[data-key=stock]').hidden = S.f.fynd;
   for (const b of document.querySelectorAll('[data-fynd-scope]'))
@@ -281,6 +344,13 @@ $('#fynd-switch').addEventListener('click', () => {
   if (S.f.fynd) S.fyndScope = 'all';
   buildOptions();
   apply();
+});
+$('#buy-today').addEventListener('click', () => {
+  S.f = {...S.f, fynd:true, price:S.f.price || 250, gems:false, newdays:0};
+  S.fyndScope = 'shelf';
+  buildOptions();
+  apply();
+  if (!S.storeId || S.storeId === ORDERS) $('#store-btn').click();
 });
 $('#fynd-scopes').addEventListener('click', e => {
   const b = e.target.closest('[data-fynd-scope]');
@@ -342,7 +412,7 @@ const list = new VList($('#list'), ROW_H, () => {
   f.n.textContent = w.name;
   f.t.textContent = w.thin || '';
   const e = it.fynd ? S.fyndEvidence.get(w) : null;
-  const hint = e?.state === 'promising' ? 'Promising value' : e?.state === 'unscored' ? 'Not enough evidence' : '';
+  const hint = it.taste ? 'Matches your taste' : e?.state === 'promising' ? 'Promising value' : e?.state === 'unscored' ? 'Not enough evidence' : '';
   f.sub.textContent = [w.prod, w.vint, hint || w.country].filter(Boolean).join(' · ');
   f.stock.className = `stock ${stockClass(it)}`;
   f.st.textContent = stockText(it);
@@ -377,6 +447,23 @@ addEventListener('popstate', () => { for (const d of document.querySelectorAll('
 $('#detail').addEventListener('click', e => {
   const it = S.detailItem, w = it?.w;
   if (!w) return;
+  const alternative = e.target.closest('[data-alternative]');
+  if (alternative) {
+    const next = S.shelfItems.get(Number(alternative.dataset.alternative));
+    if (next && inFyndScope('shelf', next.w, next, clock)) openDetail(next);
+    return;
+  }
+  const vote = e.target.closest('[data-taste]');
+  if (vote) {
+    const key = wineKey(w), kind = vote.dataset.taste;
+    if (S.taste[key] === kind) delete S.taste[key];
+    else S.taste[key] = kind;
+    store.set('taste.v1', S.taste);
+    if (S.f.fynd && S.fyndScope === 'explore') apply({keepScroll:true});
+    openDetail(it);
+    $('#detail [data-taste="' + kind + '"]')?.focus();
+    return;
+  }
   if (e.target.closest('[data-report]')) {
     S.reports[w.art] = { viv: w.viv ?? null, at: today };
     hide(w);
@@ -386,7 +473,7 @@ $('#detail').addEventListener('click', e => {
   } else return;
   saveReports();
   S.orders = {};
-  refreshFynd();
+  if (S.fyndReady) refreshFynd();
   apply({ keepScroll: true });
   openDetail(it);
 });
@@ -445,26 +532,49 @@ async function compareStores() {
   }
   const toks = norm(S.f.q).split(/\s+/).filter(Boolean);
   const rows = await Promise.all([...cands].map(async s => {
-    const m = await availOf(s.id).catch(() => null);
+    const availability = await availOf(s.id).catch(() => null);
+    const uncertain = availability?.saved || uncertainStore(s);
     let n = null;
-    if (m) {
+    if (availability) {
       n = 0;
-      for (const [i, [stock, shelf]] of m) if (passes({ w: S.wines[i], stock, shelf }, S.f, toks)) n++;
+      for (const [i, [stock, shelf]] of availability.map) {
+        if (passes({ w: S.wines[i], stock, shelf, uncertain }, S.f, toks)) n++;
+      }
     }
-    return { s, n, d: dist(s) };
+    return { s, n, uncertain, d: dist(s) };
   }));
-  rows.sort((a, b) => (b.n ?? -1) - (a.n ?? -1) || (a.d ?? 1e9) - (b.d ?? 1e9));
-  box.innerHTML = '<h3 class="sl-head">Wines matching your filters</h3>' + rows.map(({ s, n, d }) => `<div class="store-row">
+  rows.sort((a, b) => Number(a.n == null) - Number(b.n == null) || Number(!!a.uncertain) - Number(!!b.uncertain)
+    || (b.n ?? -1) - (a.n ?? -1) || (a.d ?? 1e9) - (b.d ?? 1e9));
+  box.innerHTML = '<h3 class="sl-head">Wines matching your filters</h3>' + rows.map(({ s, n, d, uncertain }) => `<div class="store-row">
     <button type="button" class="store${s.id === S.storeId ? ' current' : ''}" data-id="${esc(s.id)}">
       <span class="sn">${esc(s.name)}${S.favs.has(s.id) ? ' ★' : ''}</span>
       <span class="sa">${esc([s.town, d != null ? `${nf1.format(d)} km` : ''].filter(Boolean).join(' · '))}</span>
-      <span class="sw">${n == null ? 'couldn’t load' : `${nf.format(n)} ${n === 1 ? 'wine' : 'wines'}`}</span>
+      <span class="sw">${n == null ? 'couldn’t load' : `${nf.format(n)} ${n === 1 ? 'wine' : 'wines'}${uncertain ? ' (last checked)' : ''}`}</span>
     </button></div>`).join('');
 }
 $('#compare-btn').addEventListener('click', compareStores);
+$('#nearest-store').addEventListener('click', () => {
+  const target = $('#store-locate-status');
+  const fail = () => { target.textContent = 'Location unavailable. Search by store name instead.'; };
+  if (!navigator.geolocation) { fail(); return; }
+  target.textContent = 'Finding nearest store…';
+  navigator.geolocation.getCurrentPosition(({coords}) => {
+    if (!$('#store-dlg').open) return;
+    let nearest, best = Infinity;
+    for (const s of S.stores) {
+      if (!Number.isFinite(s.lat) || !Number.isFinite(s.lng)) continue;
+      const d = km(coords.latitude,coords.longitude,s.lat,s.lng);
+      if (d < best) { nearest = s; best = d; }
+    }
+    if (!nearest) { fail(); return; }
+    $('#store-dlg').close();
+    pickStore(nearest.id);
+  }, fail, {maximumAge:600000,timeout:10000});
+});
 
 $('#store-btn').addEventListener('click', () => {
   $('#store-q').value = '';
+  $('#store-locate-status').textContent = '';
   renderStores();
   openDialog($('#store-dlg'));
   const cur = $('#store-list .current'), box = $('#store-list');
@@ -494,7 +604,7 @@ const avail = new Map();
 function availOf(sid) {
   if (!avail.has(sid)) {
     avail.set(sid, loadStore(sid)
-      .then(rows => new Map(rows.map(([i, stock, shelf]) => [i, [stock, shelf]])))
+      .then(({ rows, saved }) => ({ saved, map: new Map(rows.map(([i, stock, shelf]) => [i, [stock, shelf]])) }))
       .catch(err => { avail.delete(sid); throw err; }));
   }
   return avail.get(sid);
@@ -505,12 +615,12 @@ async function mineItems() {
   const ids = [...S.favs].filter(id => S.stores.some(s => s.id === id));
   const maps = await Promise.all(ids.map(availOf));
   const by = new Map();
-  maps.forEach((m, k) => {
-    for (const [i, [stock, shelf]] of m) {
+  maps.forEach(({ map, saved }, k) => {
+    for (const [i, [stock, shelf]] of map) {
       let it = by.get(i);
       if (!it) by.set(i, (it = { w: S.wines[i], stock: null, shelf: null, multi: [] }));
       it.multi.push({ id: ids[k], stock, shelf });
-      it.uncertain ||= uncertainStore(S.stores.find(s => s.id === ids[k]));
+      it.uncertain ||= saved || uncertainStore(S.stores.find(s => s.id === ids[k]));
       if (stock != null) it.stock = (it.stock ?? 0) + Math.max(0, stock);
     }
   });
@@ -527,13 +637,18 @@ async function pickStore(id) {
   $('#fresh').textContent = '';
   $('#empty').hidden = true;
   S.items = [];
+  S.shelfItems = new Map();
   S.orders = {};
   list.setItems([]);
   let items;
   const st = S.stores.find(s => s.id === id);
   try {
-    items = id === MINE ? await mineItems()
-      : [...(await availOf(id))].map(([i, [stock, shelf]]) => ({ w: S.wines[i], stock, shelf, order: id === ORDERS, uncertain: uncertainStore(st) }));
+    if (id === MINE) items = await mineItems();
+    else {
+      const { map, saved } = await availOf(id);
+      items = [...map].map(([i, [stock, shelf]]) => ({ w: S.wines[i], stock, shelf, order: id === ORDERS,
+        uncertain: saved || uncertainStore(st) }));
+    }
   } catch (err) {
     if (S.storeId === id) {
       if (S.f.fynd && S.fyndScope !== 'shelf') apply();
@@ -543,10 +658,11 @@ async function pickStore(id) {
   }
   if (S.storeId !== id) return; // another store was picked meanwhile
   S.items = items;
+  S.shelfItems = new Map(items.map(item => [item.w.i,item]));
   S.orders = {};
   const note = $('#note');
   const mixed = id === MINE && items.some(it => it.uncertain);
-  const old = st && uncertainStore(st);
+  const old = st && (uncertainStore(st) || items.some(it => it.uncertain));
   S.showStockNote = !!(old || mixed || st?.partial);
   note.textContent = old && !st?.partial
     ? `Showing this store’s last confirmed list, from ${st.chk ?? 'an earlier run'}.`
@@ -589,10 +705,15 @@ function matchText(w) {
 function openDetail(it) {
   const w = it.w;
   const here = it.fynd && it.elsewhere && !it.order ? 'Catalogue' : storeName(S.storeId);
-  const evidence = it.fynd ? S.fyndEvidence.get(w) : null;
+  const evidence = S.fyndEvidence.get(w);
+  const picked = alternatives(w,S.items,{year:yearNow(),maxPrice:S.f.price,
+    onShelf:(other,row) => inFyndScope('shelf',other,row,clock), evidence:other => S.fyndEvidence.get(other)});
+  const cheaper = picked.find(x => x.it.w.price < w.price);
+  const myVote = S.taste[wineKey(w)];
+  const taste = it.taste || (!w.rating ? tasteFit(w,tasteExamples(),yearNow()) : null);
   const facts = [
     ['Country', w.country], ['Region', w.region], ['Grapes', w.grapes.join(', ')], ['Style', w.style],
-    ['Vintage', w.vint], ['Volume', w.vol && volume(w.vol)], ['Alcohol', w.abv != null && `${nf1.format(w.abv)} %`],
+    ['Listed vintage', w.vint], ['Volume', w.vol && volume(w.vol)], ['Alcohol', w.abv != null && `${nf1.format(w.abv)} %`],
     ['Sugar', w.sugar != null && `${nf1.format(w.sugar * 10)} g/l`], ['Packaging', w.packaging],
     ['Assortment', w.assortment], ['Organic', w.organic && 'Yes'], ['Launched', date(w.launched)],
     ['Article no.', w.art], ['Stores', w.stores && `Carried by ${nf.format(w.stores)} stores`],
@@ -624,6 +745,15 @@ function openDetail(it) {
       · ${nf.format(evidence.peers)} comparables (${esc(evidence.level)}). Typical Vivino rating:
       ${evidence.median.toFixed(1)}. This uses ratings across vintages, not a score for this bottle’s vintage
       or a prediction of its future price.</p>` : ''}
+    ${w.vint && !it.order ? '<p class="meta">Stock is reported by article. The exact vintage on the shelf is not verified.</p>' : ''}
+    ${taste ? `<p class="note"><strong>Worth exploring</strong> · Similar to ${esc(taste.title)} (${esc(taste.reasons.join(', '))}). Not a quality rating.</p>` : ''}
+    ${picked.length ? `<section class="yours"><h3>Similar bottles at your store</h3>
+      ${cheaper ? `<p class="meta">${esc(price(w.price-cheaper.it.w.price))} less for ${esc(cheaper.it.w.title)}. ${esc(cheaper.reasons.join(', '))}.</p>` : ''}
+      ${picked.map(({it:alt,reasons}) => `<div class="ys"><button class="linkbtn" type="button" data-alternative="${alt.w.i}">${esc(alt.w.title)}</button><span>${esc(price(alt.w.price))}</span></div><p class="meta">${esc(reasons.join(' · '))} · ${esc(stockText(alt))}</p>`).join('')}</section>` : ''}
+    <div class="chips" role="group" aria-label="Your taste, saved on this device">
+      <button class="chip" type="button" data-taste="again" aria-pressed="${myVote === 'again'}">Would buy again</button>
+      <button class="chip" type="button" data-taste="not-style" aria-pressed="${myVote === 'not-style'}">Not my style</button>
+    </div>
     <div class="yours" id="yours" data-w="${w.i}" hidden></div>
     <p class="match">${matchText(w)}</p>
     <dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
@@ -649,8 +779,8 @@ async function fillYours(it) {
   const maps = await Promise.all(ids.map(id => availOf(id).catch(() => null)));
   if (!el.isConnected || el.dataset.w !== String(it.w.i)) return; // another wine opened meanwhile
   el.innerHTML = '<h3>Your stores</h3>' + ids.map((id, k) => {
-    const v = maps[k]?.get(it.w.i);
-    const uncertain = uncertainStore(S.stores.find(s => s.id === id));
+    const v = maps[k]?.map.get(it.w.i);
+    const uncertain = maps[k]?.saved || uncertainStore(S.stores.find(s => s.id === id));
     const one = v ? { w: it.w, stock: v[0], shelf: v[1], uncertain } : null;
     const text = !maps[k] ? 'Couldn’t load' : !one ? uncertain ? 'Stock unconfirmed' : 'Not carried' : stockText(one) + (one.shelf && !uncertain ? ` · Shelf ${one.shelf}` : '');
     return `<div class="ys"><span>${esc(storeName(id))}</span><span class="v ${one ? stockClass(one) : ''}">${esc(text)}</span></div>`;
@@ -668,7 +798,7 @@ async function start() {
   }
   for (const s of S.stores) s.hay = norm(`${s.name} ${s.address || ''} ${s.town} ${s.id}`);
   applyReports();
-  refreshFynd();
+  S.catalogReady = true;
   S.stores.sort((a, b) => a.town.localeCompare(b.town, 'sv') || a.name.localeCompare(b.name, 'sv'));
   const m = S.meta;
   if (status.saved) {
@@ -687,6 +817,21 @@ async function start() {
     else { $('#summary').textContent = 'Pick a store to see its wines.'; $('#store-btn').click(); }
   }
 }
+
+function refreshClock() {
+  if (document.visibilityState === 'hidden') return;
+  const prev = clock;
+  clock = marketClock();
+  today = clock.today;
+  if ((!S.storeId && !S.f.fynd) || !S.wines.length) return;
+  if (prev.today !== today && S.storeId) { void pickStore(S.storeId); return; }
+  // A signed timestamp can cross its launch time while the app stays open.
+  if (prev.today !== today || S.wines.some(w => w.launchAt && launchPhase(w, prev) !== launchPhase(w, clock))) {
+    apply({ keepScroll: true });
+  }
+}
+document.addEventListener('visibilitychange', refreshClock);
+setInterval(refreshClock, 30_000);
 
 start();
 
