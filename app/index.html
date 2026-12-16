@@ -27,6 +27,14 @@
       <input id="q" type="search" placeholder="Name, producer, grape, region…" autocomplete="off"
              autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-label="Search wines">
     </div>
+    <div class="chips" aria-label="Wine views">
+      <button id="fynd-switch" class="chip" type="button" aria-pressed="false">Fynd</button>
+    </div>
+    <div id="fynd-scopes" class="chips" role="group" aria-label="Fynd availability" hidden>
+      <button class="chip" type="button" data-fynd-scope="all" aria-pressed="true">All wines</button>
+      <button class="chip" type="button" data-fynd-scope="shelf" aria-pressed="false">At my store</button>
+      <button class="chip" type="button" data-fynd-scope="upcoming" aria-pressed="false">Upcoming</button>
+    </div>
     <div id="quick" class="chips quick" role="toolbar" aria-label="Quick picks"></div>
     <div class="chips" role="toolbar" aria-label="Filters and sort">
       <label class="chip sel"><span class="sr">Sort</span><select id="sort">
@@ -53,10 +61,10 @@
 
   <main>
     <p id="offline" class="note" hidden></p>
-    <p id="fynd-note" class="note" hidden>Fynd compares Vivino ratings with similar-priced wines of the same type. It doesn’t predict future prices.</p>
+    <p id="fynd-note" class="note" hidden>Fynd compares the whole catalogue. Promising value means better rated than similar wines at a similar price. Ratings may span vintages; wines without enough evidence are listed but not ranked.</p>
     <p id="note" class="note" hidden></p>
     <div id="list" class="list"></div>
-    <p id="empty" class="empty" hidden>No wines match. <button id="empty-reset" type="button">Reset filters</button></p>
+    <p id="empty" class="empty" hidden><span id="empty-text">No wines match.</span> <button id="empty-reset" type="button">Reset filters</button></p>
   </main>
 
   <template id="row-tpl">
