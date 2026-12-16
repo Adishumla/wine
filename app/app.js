@@ -5,6 +5,7 @@ import { loadAll, loadStore, loadSidecar, norm, status } from './data.js';
 import { VList } from './vlist.js';
 import { assessCatalogue, inFyndScope, launchPhase, marketClock } from './fynd.js';
 import { alternatives, tasteFit, wineKey } from './buy.js';
+import { explainRank, researchedNote } from './fynd-notes.js';
 
 const $ = s => document.querySelector(s);
 const ROW_H = 76;
@@ -706,6 +707,7 @@ function openDetail(it) {
   const w = it.w;
   const here = it.fynd && it.elsewhere && !it.order ? 'Catalogue' : storeName(S.storeId);
   const evidence = S.fyndEvidence.get(w);
+  const explanation = explainRank(w,evidence), note = researchedNote(w,today);
   const picked = alternatives(w,S.items,{year:yearNow(),maxPrice:S.f.price,
     onShelf:(other,row) => inFyndScope('shelf',other,row,clock), evidence:other => S.fyndEvidence.get(other)});
   const cheaper = picked.find(x => x.it.w.price < w.price);
@@ -740,11 +742,11 @@ function openDetail(it) {
       </div>
       ${ratingCard(w)}
     </div>
-    ${evidence?.state === 'unscored' ? `<p class="note"><strong>Fynd</strong> · ${esc(evidence.reason)}.</p>`
-      : evidence ? `<p class="note"><strong>${evidence.state === 'promising' ? 'Promising value' : 'Fynd comparison'}</strong>
-      · ${nf.format(evidence.peers)} comparables (${esc(evidence.level)}). Typical Vivino rating:
-      ${evidence.median.toFixed(1)}. This uses ratings across vintages, not a score for this bottle’s vintage
-      or a prediction of its future price.</p>` : ''}
+    ${explanation ? `<section class="note"><strong>${esc(explanation.title)}</strong> · ${esc(explanation.text)}
+      ${explanation.caveat ? `<p class="meta">${esc(explanation.caveat)}</p>` : ''}</section>` : ''}
+    ${note ? `<section class="note"><strong>Research note · ${esc(note.vintage)}</strong>
+      <p>${esc(note.text)}</p><p class="meta"><a href="${esc(note.url)}" target="_blank" rel="noopener">${esc(note.source)}</a>
+      · Checked ${esc(date(note.checked))}. Not a stock check.</p></section>` : ''}
     ${w.vint && !it.order ? '<p class="meta">Stock is reported by article. The exact vintage on the shelf is not verified.</p>' : ''}
     ${taste ? `<p class="note"><strong>Worth exploring</strong> · Similar to ${esc(taste.title)} (${esc(taste.reasons.join(', '))}). Not a quality rating.</p>` : ''}
     ${picked.length ? `<section class="yours"><h3>Similar bottles at your store</h3>

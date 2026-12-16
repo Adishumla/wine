@@ -236,7 +236,7 @@ jobs:
         if: always() && steps.build.outcome == 'success'
         id: fynd
         run: |
-          for test in value fynd buy fynd_shadow snapshot; do
+          for test in value fynd buy fynd_shadow snapshot fynd_notes; do
             node "pipeline/tests/test_${test}.mjs"
           done
           node pipeline/build_fynd.mjs data/app
