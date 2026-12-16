@@ -117,6 +117,9 @@ def search(q: dict) -> httpx.Response:
         types["Vitt vin"] += 1
     if sid in knobs["incomplete_repair"] and q.get("assortmentText") == FAST_A and not q.get("categoryLevel2"):
         doc += 1  # the wider search still cannot deliver everything it counts
+    if sid and not q.get("assortmentText") and q.get("sortBy") != "ProductLaunchDate":
+        if (sid == "0102" and knobs["local_gap"]) or sid in knobs["incomplete_repair"]:
+            doc += 1  # the mocked missing wine is also absent from the full listing
     page = int(q["page"])
     ids = list(range((page - 1) * 30, min(page * 30, len(sel))))
     if not sid and q.get("categoryLevel2") == "Rött vin" and q.get("assortmentText") == FAST_A and q.get("sortBy") == "Name":

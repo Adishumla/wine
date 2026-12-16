@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import json
+from unittest.mock import patch
 
 from pipeline.tests.mock import BY_ID, DATA, FAST_A, LOCAL, STATE, TEMP, calls, fresh, ids, knobs, reset_knobs  # noqa: I001
 
@@ -82,10 +83,12 @@ def test_failures_keep_previous_file() -> None:
     fresh()
     knobs["local_gap"] = False
     assortment.MAX_CRAWL_PAGES, old = 0, assortment.MAX_CRAWL_PAGES
+    assortment.MAX_FULL_REPAIR_PAGES, old_full = 0, assortment.MAX_FULL_REPAIR_PAGES
     try:
         assert run.main(["fetch"]) == 1
     finally:
         assortment.MAX_CRAWL_PAGES = old
+        assortment.MAX_FULL_REPAIR_PAGES = old_full
         reset_knobs()
     a = out()
     assert a["stores"]["0102"]["status"] == "stale" and a["stores"]["0102"].get("capped")
@@ -212,11 +215,40 @@ def test_complete_narrow_slice_with_old_head_count() -> None:
         old = assortment.MAX_REPAIR_PAGES
         assortment.MAX_REPAIR_PAGES = 0
         try:
-            code, a = run_with(head_count_drift={"1208"})
+            with patch.object(assortment, "MAX_FULL_REPAIR_PAGES", 0):
+                code, a = run_with(head_count_drift={"1208"})
             assert code == 1 and a["stores"]["1208"]["status"] == "stale"
             assert a["counts"]["repair_attempts"] == 0 and not calls[f"store 1208 {FAST_A} None"]
         finally:
             assortment.MAX_REPAIR_PAGES = old
+    finally:
+        white["_rows"].add("1208")
+
+
+def test_whole_store_repair_has_its_own_budget_and_keeps_stale_on_short_read() -> None:
+    code, _ = run_with()
+    assert code == 0
+    before = out()["stores"]["1208"]
+    white = BY_ID["10005"]
+    white["_rows"].discard("1208")
+    try:
+        # Simulate several overlapping older sources via drift and a missing stock row.
+        # With the ordinary crawl budget exhausted, the priority store still gets one
+        # complete direct listing; a subsequent short result must not replace it.
+        with patch.object(assortment, "PRIORITY_STORES", ("1208",)), \
+                patch.object(assortment, "MAX_CRAWL_PAGES", 0), \
+                patch.object(assortment, "MAX_FULL_REPAIR_PAGES", 5):
+            code, a = run_with(head_count_drift={"1208"}, local_gap=True)
+            fixed = a["stores"]["1208"]
+            assert fixed["status"] == "crawled" and not fixed.get("capped") and not fixed["gaps"]
+            assert fixed["checked_at"] > before["checked_at"]
+            assert a["counts"]["full_repair_attempts"] == a["counts"]["full_repair_complete"] == 1
+            assert listed("1208")["10005"] == [None, None]
+            code, a = run_with(head_count_drift={"1208"}, incomplete_repair={"1208"})
+            stale = a["stores"]["1208"]
+            assert code == 1 and stale["status"] == "stale"
+            assert stale["wines"] == fixed["wines"] and stale["checked_at"] == fixed["checked_at"]
+            assert a["counts"]["full_repair_attempts"] == 1 and not a["counts"]["full_repair_complete"]
     finally:
         white["_rows"].add("1208")
 

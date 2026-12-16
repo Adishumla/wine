@@ -15,6 +15,7 @@
    phase 2 method: the one assortment and type that are off, else the assortments, else the whole store), within
    MAX_CRAWL_PAGES, oldest last-good list first. A complete narrow slice that still disagrees with the
    head is retried at whole-assortment scope with its own count, within a separate page budget. A
+   bounded final pass tries complete store listings for unresolved gaps, prioritizing Sergel. A
    store that still doesn't add up keeps its previous list and date ("stale"), or, with no previous list, keeps
    today's with the status "incomplete"; either way the step reports it.
 7. Spot checks: SPOT_CHECKS stores that added up are fetched in full and compared, to measure how often a list
@@ -50,6 +51,9 @@ SLICE_ABOVE = 600  # range assortments larger than this are fetched per type: fe
 MAX_HEAD_PAGES = 10
 MAX_CRAWL_PAGES = 900  # first-pass pages of direct fetches per run; stores beyond this go stale
 MAX_REPAIR_PAGES = 360  # first-pass pages for widening confirmed narrow results (~3 min before extra sorts)
+# This pass shares the existing request pacing; only its first-pass page estimates are budgeted.
+MAX_FULL_REPAIR_PAGES = 150
+PRIORITY_STORES = ("0113",)  # Sergel, the store used for live acceptance
 SPOT_CHECKS = 2
 KEEP = ("productId", "productNumber", "productNameBold", "productNameThin", "producerName", "supplierName",
         "vintage", "country", "originLevel1", "originLevel2", "categoryLevel2", "categoryLevel3", "assortmentText",
@@ -400,6 +404,33 @@ def fetch(http: Http) -> dict:
         lap("repairs")
         print(f"fetch: {sum(o['complete'] for o in repaired)} of {len(repairs)} widened assortments complete", flush=True)
 
+    # The earlier passes can still compare products to older counts, especially when several
+    # assortments drift or the normal budget skips a store. A complete unfiltered store search
+    # has its own count; use it instead of stitching together separately timed slices.
+    full_budget = MAX_FULL_REPAIR_PAGES
+    full_candidates = sorted(
+        (sid for sid in gapped if (None, None) not in crawls.get(sid, {})),
+        key=lambda sid: (sid not in PRIORITY_STORES, last_good(sid), crawl_pages(heads[sid], (None, None)), sid),
+    )
+    full_chosen = []
+    for sid in full_candidates:
+        if not assemble(sid)[1]["gaps"]:
+            continue
+        cost = crawl_pages(heads[sid], (None, None))
+        if cost <= full_budget:
+            full_chosen.append(sid)
+            full_budget -= cost
+    full_results = dict(zip(full_chosen, _pmap(lambda sid: crawl(sid, (None, None)), full_chosen)))
+    full_complete = {sid: out for sid, out in full_results.items() if out["complete"]
+                     and (out["unique"] or not heads[sid]["doc_count"])}
+    add_new(full_complete.values())
+    for sid, out in full_complete.items():
+        crawls[sid] = {(None, None): out}
+    capped = set(capped) - full_complete.keys()
+    if full_results:
+        lap("full_repairs")
+        print(f"fetch: {len(full_complete)} of {len(full_results)} whole-store repairs complete", flush=True)
+
     # Spot checks: fetch a few stores that added up in full, and compare.
     rnd = random.Random(today.isoformat())
     ok = sorted(sid for sid in stores if sid not in gapped and heads[sid]["status"] == 200 and heads[sid]["doc_count"])
@@ -437,6 +468,12 @@ def fetch(http: Http) -> dict:
                       "wines": [[pid, *v] for pid, v in sorted(listed.items())]}
         out_stores[sid] = entry
 
+    for sid in PRIORITY_STORES:
+        if sid in out_stores:
+            entry = out_stores[sid]
+            print(f"fetch: store {sid} status={entry['status']} wines={len(entry['wines'])} "
+                  f"checked_at={entry['checked_at']:.0f} whole_store_repair={sid in full_complete}", flush=True)
+
     carried = collections.Counter(row[0] for s in out_stores.values() for row in s["wines"])
     wines = {}
     for pid in sorted(carried):
@@ -456,6 +493,7 @@ def fetch(http: Http) -> dict:
                    "store_wine_pairs": sum(carried.values()), "gapped_stores": len(gapped),
                    "capped_stores": len(capped), "crawled_parts": sum(len(c) for c in crawls.values()),
                    "repair_attempts": len(repairs), "repair_complete": sum(o["complete"] for o in repaired),
+                   "full_repair_attempts": len(full_results), "full_repair_complete": len(full_complete),
                    "rows_outside": sum(s.get("rows_outside") or 0 for s in out_stores.values())},
         "spot_checks": spot, "assortments": in_stores, "slices": slices, "store_info": info,
         "stores": out_stores, "wines": wines,
