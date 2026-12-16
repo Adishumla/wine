@@ -3,12 +3,13 @@
 
 import { loadAll, loadStore, norm, status } from './data.js';
 import { VList } from './vlist.js';
+import { isValueFind } from './value.js';
 
 const $ = s => document.querySelector(s);
 const ROW_H = 76;
 const RATED = new Set(['accept', 'override', 'checked']);
 const DEFAULTS = { q: '', sort: 'adj', type: '', price: 0, rating: 0, count: 0, country: '', stock: true, rated: false,
-  organic: false, newdays: 0, gems: false };
+  organic: false, newdays: 0, gems: false, fynd: false };
 const PRICES = [80, 100, 125, 150, 200, 250, 300, 400, 500, 750, 1000];
 const RATINGS = [3.5, 3.7, 3.8, 3.9, 4.0, 4.1, 4.2, 4.4];
 const COUNTS = [25, 100, 500, 1000, 5000, 10000];
@@ -16,6 +17,7 @@ const MINE = 'mine'; // the store choice "any of my stores"
 const ORDERS = 'orders'; // the store choice "order only": the range ordered to any store for pickup
 // Quick picks: one tap sets these filters (everything else back to defaults); tapping again clears them.
 const PRESETS = [
+  { id: 'fynd', label: 'Fynd', f: { fynd: true, sort: 'value' } },
   { id: 'under150', label: 'Best under 150 kr', f: { price: 150, sort: 'adj', rated: true } },
   { id: 'top', label: 'Top rated here', f: { sort: 'adj', rated: true } },
   { id: 'value', label: 'Best value', f: { sort: 'value', rated: true } },
@@ -89,6 +91,8 @@ const compact = n => (n < 1000 ? String(n) : n < 10000 ? `${(n / 1000).toFixed(1
 const volume = ml => (ml >= 1000 ? `${nf1.format(ml / 1000)} l` : `${nf.format(ml)} ml`);
 const date = d => (d ? dateFmt.format(new Date(`${d}T12:00:00`)) : '');
 const tier = r => (r == null ? 'r0' : r >= 4.2 ? 'r5' : r >= 4.0 ? 'r4' : r >= 3.8 ? 'r3' : r >= 3.5 ? 'r2' : 'r1');
+const uncertainStore = s => !!(s?.stale || s?.partial || status.saved ||
+  (s?.chk && s.chk.slice(0, 10) < daysAgo(1)));
 const storeName = id => (id === MINE ? 'Any of my stores' : id === ORDERS ? 'Order only'
   : S.stores.find(s => s.id === id)?.name ?? id);
 const daysAgo = n => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
@@ -111,6 +115,8 @@ const inStock = it => (it.order || it.stock > 0) && !upcoming(it); // an order w
 function stockText(it) {
   if (upcoming(it)) return `Arrives ${date(it.w.launched).replace(/ \d{4}$/, '')}`;
   if (it.order) return it.w.stores ? `Order · on shelves in ${nf.format(it.w.stores)}` : 'Order to any store';
+  if (it.uncertain) return it.stock == null ? 'Stock unconfirmed' : it.stock > 0
+    ? `${nf.format(it.stock)} last seen in stock` : 'Last seen sold out';
   if (it.stock == null) return 'Not in store yet';
   if (it.multi && it.stock > 0) {
     const n = it.multi.filter(x => x.stock > 0).length;
@@ -118,7 +124,7 @@ function stockText(it) {
   }
   return it.stock > 0 ? `${nf.format(it.stock)} in stock` : 'Sold out';
 }
-const stockClass = it => (it.order && !upcoming(it) ? 'order' : upcoming(it) || it.stock == null ? 'soon' : it.stock > 0 ? 'ok' : 'out');
+const stockClass = it => (it.order && !upcoming(it) ? 'order' : upcoming(it) || it.uncertain || it.stock == null ? 'soon' : it.stock > 0 ? 'ok' : 'out');
 
 // ---------- sorting and filtering
 
@@ -157,6 +163,7 @@ function passes(it, f, toks) {
   if (f.rating && !(w.rating >= f.rating)) return false;
   if (f.count && !(w.count >= f.count)) return false;
   if (f.newdays && !(w.launched && w.launched <= today && w.launched >= daysAgo(f.newdays))) return false;
+  if (f.fynd && !isValueFind(w)) return false;
   if (f.gems && !(w.rating >= 4.0 && w.count < 500)) return false;
   return !toks.length || toks.every(t => w.hay.includes(t));
 }
@@ -174,6 +181,7 @@ function apply({ keepScroll = false } = {}) {
   if (!keepScroll && scrollY > 0) scrollTo(0, 0);
   list.setItems(out);
   $('#summary').textContent = S.storeId ? `${nf.format(out.length)} ${out.length === 1 ? 'wine' : 'wines'} · ${nf.format(rated)} rated` : '';
+  $('#fynd-note').hidden = !f.fynd;
   $('#empty').hidden = out.length > 0 || !S.storeId;
   syncControls();
   store.set('filters', { ...f, q: '' });
@@ -283,7 +291,7 @@ const list = new VList($('#list'), ROW_H, () => {
   f.sub.textContent = [w.prod, w.vint, w.country].filter(Boolean).join(' · ');
   f.stock.className = `stock ${stockClass(it)}`;
   f.st.textContent = stockText(it);
-  f.shelf.textContent = it.shelf ? `Shelf ${it.shelf}` : '';
+  f.shelf.textContent = it.shelf && !it.uncertain ? `Shelf ${it.shelf}` : '';
   f.price.textContent = price(w.price);
   f.vol.textContent = w.vol && w.vol !== 750 ? volume(w.vol) : ''; // a half bottle or a box shouldn't pass for a bottle
 });
@@ -322,6 +330,7 @@ $('#detail').addEventListener('click', e => {
     unhide(w);
   } else return;
   saveReports();
+  S.orders = {};
   apply({ keepScroll: true });
   openDetail(it);
 });
@@ -445,6 +454,7 @@ async function mineItems() {
       let it = by.get(i);
       if (!it) by.set(i, (it = { w: S.wines[i], stock: null, shelf: null, multi: [] }));
       it.multi.push({ id: ids[k], stock, shelf });
+      it.uncertain ||= uncertainStore(S.stores.find(s => s.id === ids[k]));
       if (stock != null) it.stock = (it.stock ?? 0) + Math.max(0, stock);
     }
   });
@@ -456,25 +466,35 @@ async function pickStore(id) {
   store.set('store', id);
   $('#store-name').textContent = storeName(id);
   $('#summary').textContent = 'Loading…';
+  $('#note').hidden = true;
+  $('#fresh').textContent = '';
+  $('#empty').hidden = true;
+  S.items = [];
+  S.orders = {};
+  list.setItems([]);
   let items;
+  const st = S.stores.find(s => s.id === id);
   try {
     items = id === MINE ? await mineItems()
-      : [...(await availOf(id))].map(([i, [stock, shelf]]) => ({ w: S.wines[i], stock, shelf, order: id === ORDERS }));
+      : [...(await availOf(id))].map(([i, [stock, shelf]]) => ({ w: S.wines[i], stock, shelf, order: id === ORDERS, uncertain: uncertainStore(st) }));
   } catch (err) {
-    $('#summary').textContent = `Couldn't load this store (${err.message}).`;
+    if (S.storeId === id) $('#summary').textContent = `Couldn't load this store (${err.message}).`;
     return;
   }
   if (S.storeId !== id) return; // another store was picked meanwhile
   S.items = items;
   S.orders = {};
-  const st = S.stores.find(s => s.id === id);
   const note = $('#note');
-  note.hidden = !st?.stale && !st?.partial;
-  note.textContent = st?.stale
-    ? `This store's list couldn't be checked in the last update; it's from ${st.chk ?? 'an earlier run'}.`
+  const mixed = id === MINE && items.some(it => it.uncertain);
+  const old = st && uncertainStore(st);
+  note.hidden = !old && !mixed;
+  note.textContent = old && !st?.partial
+    ? `Showing this store’s last confirmed list, from ${st.chk ?? 'an earlier run'}.`
+    : mixed ? 'Some pinned stores have saved or incomplete stock; totals may be out of date.'
     : 'This store’s list may be missing a few wines: the last update couldn’t check it.';
   $('#fresh').textContent = st?.chk ? `Stock ${shortDate(st.chk)}`
     : id === ORDERS && S.meta.orders?.checked_at ? `Range ${shortDate(S.meta.orders.checked_at)}` : '';
+  $('button[data-key=stock]').textContent = old || mixed ? 'Last seen in stock' : 'In stock';
   buildOptions();
   apply();
 }
@@ -534,10 +554,13 @@ function openDetail(it) {
       <div class="card stock ${stockClass(it)}">
         <div class="k">${esc(here)}</div>
         <div class="v">${esc(stockText(it))}</div>
-        <div class="s">${it.order ? `<a href="${esc(sbUrl(w))}" target="_blank" rel="noopener">Order on systembolaget.se</a>, pick up in any store` : it.multi ? 'Per store below' : it.shelf ? `Shelf ${esc(it.shelf)}` : it.stock == null ? 'Not stocked yet' : 'No shelf listed'}</div>
+        <div class="s">${it.order ? `<a href="${esc(sbUrl(w))}" target="_blank" rel="noopener">Order on systembolaget.se</a>, pick up in any store` : it.uncertain ? `<a href="${esc(sbUrl(w))}" target="_blank" rel="noopener">Check current stock at Systembolaget</a>` : it.multi ? 'Per store below' : it.shelf ? `Shelf ${esc(it.shelf)}` : it.stock == null ? 'Not stocked yet' : 'No shelf listed'}</div>
       </div>
       ${ratingCard(w)}
     </div>
+    ${isValueFind(w) ? `<p class="note"><strong>Fynd</strong> · Adjusted Vivino score is
+      ${w.value.toFixed(2)} points above similar-priced wines of the same type.
+      That’s a value signal, not a price forecast.</p>` : ''}
     <div class="yours" id="yours" data-w="${w.i}" hidden></div>
     <p class="match">${matchText(w)}</p>
     <dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
@@ -564,8 +587,9 @@ async function fillYours(it) {
   if (!el.isConnected || el.dataset.w !== String(it.w.i)) return; // another wine opened meanwhile
   el.innerHTML = '<h3>Your stores</h3>' + ids.map((id, k) => {
     const v = maps[k]?.get(it.w.i);
-    const one = v ? { w: it.w, stock: v[0], shelf: v[1] } : null;
-    const text = !maps[k] ? 'Couldn’t load' : !one ? 'Not carried' : stockText(one) + (one.shelf ? ` · Shelf ${one.shelf}` : '');
+    const uncertain = uncertainStore(S.stores.find(s => s.id === id));
+    const one = v ? { w: it.w, stock: v[0], shelf: v[1], uncertain } : null;
+    const text = !maps[k] ? 'Couldn’t load' : !one ? uncertain ? 'Stock unconfirmed' : 'Not carried' : stockText(one) + (one.shelf && !uncertain ? ` · Shelf ${one.shelf}` : '');
     return `<div class="ys"><span>${esc(storeName(id))}</span><span class="v ${one ? stockClass(one) : ''}">${esc(text)}</span></div>`;
   }).join('');
 }
