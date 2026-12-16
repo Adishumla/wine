@@ -89,7 +89,7 @@ input[type="search"]:focus { border-color: var(--accent); }
   font-size: 16px; /* under 16px, iOS zooms in on focus */ -webkit-appearance: none; appearance: none; outline: none;
 }
 .tog, .reset { padding: 0 14px; }
-.chip.on, .tog[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.chip.on, .tog[aria-pressed="true"], #fynd-switch[aria-pressed="true"], [data-fynd-scope][aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
 .reset { color: var(--accent); border-style: dashed; }
 .quick { padding-bottom: 6px; }
 .qp { padding: 0 14px; font-size: 14px; height: 32px; }
