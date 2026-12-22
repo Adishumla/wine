@@ -6,16 +6,39 @@ const CACHE = 'wine-snapshot-v2';
 const CORE = 'data/.complete-core';
 let generation, wineIndices;
 
-async function getJSON(path) {
-  const r = await fetch(path, { cache: 'no-cache', credentials: 'same-origin' });
-  // In particular, never accept or save the Access sign-in page as application data.
-  if (!r.ok || r.redirected) throw new Error(`${path}: HTTP ${r.status}${r.redirected ? ' (redirected)' : ''}`);
-  return r.json();
+const REQUEST_TIMEOUT_MS = 15_000;
+const CACHE_TIMEOUT_MS = 2_000;
+
+// A stalled response (including a body that never finishes) must not prevent
+// fallback. Race explicitly as not every browser/cache implementation settles
+// promptly when aborted. Late replies cannot commit a snapshot.
+async function within(operation, ms, message, cancel = () => {}) {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(operation),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => { reject(new Error(message)); cancel(); }, ms);
+      }),
+    ]);
+  } finally { clearTimeout(timer); }
 }
 
-async function readSaved(key) {
-  try { return await (await (await caches.open(CACHE)).match(key))?.json(); }
-  catch { return undefined; } // storage disabled/evicted; network use still works
+async function getJSON(path, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  return within(async () => {
+    const r = await fetch(path, { cache: 'no-cache', credentials: 'same-origin', signal: controller.signal });
+    // In particular, never accept or save the Access sign-in page as application data.
+    if (!r.ok || r.redirected) throw new Error(`${path}: HTTP ${r.status}${r.redirected ? ' (redirected)' : ''}`);
+    return r.json();
+  }, timeoutMs, `${path}: request timed out`, () => controller.abort());
+}
+
+async function readSaved(key, timeoutMs = CACHE_TIMEOUT_MS) {
+  try {
+    return await within(async () => (await (await caches.open(CACHE)).match(key))?.json(),
+      timeoutMs, 'saved data timed out');
+  } catch { return undefined; } // storage disabled/evicted; network use still works
 }
 
 function writeSaved(key, data) {
@@ -56,17 +79,17 @@ function coreData({ w, directory, meta } = {}) {
   return { wines, stores, meta, indices };
 }
 
-export async function loadAll() {
+export async function loadAll({ requestTimeoutMs = REQUEST_TIMEOUT_MS, cacheTimeoutMs = CACHE_TIMEOUT_MS } = {}) {
   let decoded;
   try {
-    const [w, directory, meta] = await Promise.all(['wines', 'stores', 'meta'].map(n => getJSON(`data/${n}.json`)));
+    const [w, directory, meta] = await Promise.all(['wines', 'stores', 'meta'].map(n => getJSON(`data/${n}.json`, requestTimeoutMs)));
     const core = { w, directory, meta };
     decoded = coreData(core);
     // One CacheStorage entry is the commit marker: later opens cannot read a half-updated core.
     void writeSaved(CORE, core);
     status.saved = false;
   } catch (error) {
-    const saved = await readSaved(CORE);
+    const saved = await readSaved(CORE, cacheTimeoutMs);
     if (!saved) throw error;
     decoded = coreData(saved);
     status.saved = true;
