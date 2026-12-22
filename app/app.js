@@ -653,7 +653,7 @@ async function pickStore(id) {
   } catch (err) {
     if (S.storeId === id) {
       if (S.f.fynd && S.fyndScope !== 'shelf') apply();
-      else $('#summary').textContent = "Couldn't load this store.";
+      else $('#summary').textContent = "Couldn't load this store. Pick it again to retry.";
     }
     return;
   }
@@ -792,31 +792,37 @@ async function fillYours(it) {
 // ---------- start
 
 async function start() {
+  const help = $('#startup-help');
   try {
     Object.assign(S, await loadAll());
+    for (const s of S.stores) s.hay = norm(`${s.name} ${s.address || ''} ${s.town} ${s.id}`);
+    applyReports();
+    S.catalogReady = true;
+    S.stores.sort((a, b) => a.town.localeCompare(b.town, 'sv') || a.name.localeCompare(b.name, 'sv'));
+    const m = S.meta;
+    if (status.saved) {
+      const note = $('#offline');
+      note.hidden = false;
+      note.textContent = `Couldn't reach the site (offline or signed out): showing saved data from ${m.stock_checked_at}.`;
+    }
+    $('#store-meta').textContent = `${nf.format(m.wines)} wines, ${nf.format(m.rated)} with a confirmed Vivino rating. `
+      + `Stock checked ${m.stock_checked_at}; ratings checked ${m.ratings_checked?.join(' to ') ?? '–'}.`;
+    syncControls();
+    const last = store.get('store');
+    if (last && (S.stores.some(s => s.id === last) || (last === MINE && S.favs.size) || (last === ORDERS && m.orders))) {
+      await pickStore(last);
+    } else {
+      if (S.f.fynd) { buildOptions(); apply(); }
+      else { $('#summary').textContent = 'Pick a store to see its wines.'; $('#store-btn').click(); }
+    }
+    help.hidden = true;
   } catch (err) {
-    $('#summary').textContent = `No data (${err.message}). Run: python -m pipeline.run build`;
-    return;
-  }
-  for (const s of S.stores) s.hay = norm(`${s.name} ${s.address || ''} ${s.town} ${s.id}`);
-  applyReports();
-  S.catalogReady = true;
-  S.stores.sort((a, b) => a.town.localeCompare(b.town, 'sv') || a.name.localeCompare(b.name, 'sv'));
-  const m = S.meta;
-  if (status.saved) {
-    const note = $('#offline');
-    note.hidden = false;
-    note.textContent = `Couldn't reach the site (offline or signed out): showing saved data from ${m.stock_checked_at}.`;
-  }
-  $('#store-meta').textContent = `${nf.format(m.wines)} wines, ${nf.format(m.rated)} with a confirmed Vivino rating. `
-    + `Stock checked ${m.stock_checked_at}; ratings checked ${m.ratings_checked?.join(' to ') ?? '–'}.`;
-  syncControls();
-  const last = store.get('store');
-  if (last && (S.stores.some(s => s.id === last) || (last === MINE && S.favs.size) || (last === ORDERS && m.orders))) {
-    pickStore(last);
-  } else {
-    if (S.f.fynd) { buildOptions(); apply(); }
-    else { $('#summary').textContent = 'Pick a store to see its wines.'; $('#store-btn').click(); }
+    S.catalogReady = false;
+    $('#summary').textContent = 'Could not load the wine catalogue.';
+    help.hidden = false;
+    // Keep the reload link usable even if app initialization itself failed.
+    help.firstChild.textContent = 'The app could not start. If you are connected, ';
+    console.warn('Wine catalogue startup failed', err);
   }
 }
 
