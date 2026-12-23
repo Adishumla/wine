@@ -99,6 +99,59 @@ export function assessCatalogue(wines, year = new Date().getFullYear()) {
   return result;
 }
 
+// Nightly sidecar contract, shared by the pipeline and the app. Bump the algorithm when results can change.
+export const FYND_SCHEMA = 2;
+export const FYND_ALGORITHM = 'value-1+producer-leads-1';
+export const fyndRowKey = w => w.id == null || w.id === '' ? null : String(w.id);
+
+// FNV-1a: detects a mismatched catalogue; not a security check.
+export function textHash(text, h = 0x811c9dc5) {
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
+  return h;
+}
+
+export function catalogueHash(wines) {
+  const ids = wines.map(w => JSON.stringify([String(w.id ?? ''), String(w.art), String(w.vint ?? '')])).sort();
+  return ids.reduce((h, id) => textHash(id, h), 0x811c9dc5).toString(16).padStart(8, '0');
+}
+
+const validRow = e => (e?.state === 'unscored' && typeof e.reason === 'string')
+  || (['ranked','promising'].includes(e?.state) && Number.isFinite(e.edge) && Number.isFinite(e.median));
+
+// Returns evidence and producer leads by wine, or null when the sidecar is not for exactly this catalogue.
+export function readSidecar(d, wines, { generation, year }) {
+  if (d?.schema !== FYND_SCHEMA || d.algorithm !== FYND_ALGORITHM || d.year !== year
+    || typeof generation !== 'string' || d.generation !== generation || !d.rows || d.ids !== catalogueHash(wines)) return null;
+  const byId = new Map(), evidence = new Map(), leads = new Map();
+  for (const w of wines) {
+    const key = fyndRowKey(w);
+    if (key !== null) byId.set(key, byId.has(key) ? null : w); // null: repeated, so never matched
+  }
+  for (const w of wines) {
+    const key = fyndRowKey(w);
+    if (byId.get(key) !== w) { evidence.set(w, { state:'unscored', reason:'Product record is ambiguous' }); continue; }
+    if (!validRow(d.rows[key])) return null;
+    evidence.set(w, d.rows[key]);
+  }
+  for (const [key, lead] of Object.entries(d.leads ?? {})) {
+    const w = byId.get(key);
+    const from = Array.isArray(lead?.from) ? lead.from.map(id => byId.get(String(id))) : [];
+    if (!w || Number.isFinite(w.rating) || from.length < 3 || new Set(from).size !== from.length) continue;
+    if (from.some(x => !x || x === w || clean(x.prod) !== clean(w.prod)
+      || !clean(w.country) || clean(x.country) !== clean(w.country) || !clean(w.type) || clean(x.type) !== clean(w.type)
+      || !Number.isFinite(x.saved?.rating ?? x.rating) || (x.saved?.count ?? x.count) < 50)) continue;
+    const distinct = new Set(from.map(x=>x.viv ? 'viv:'+x.viv : 'name:'+clean(x.title||x.name).replace(/\b(19|20)\d\d\b/g,'').trim()));
+    if (distinct.size !== from.length) continue;
+    if (!Number.isInteger(lead.above) || lead.above < 3 || lead.above > from.length || lead.of !== from.length) continue;
+    leads.set(w, { above:lead.above, of:lead.of, from });
+  }
+  return { evidence, leads };
+}
+
+export const FYNDS = ['all','shelf','upcoming','explore'];
+export const restoreFyndScope = scope => FYNDS.includes(scope) ? scope : 'all';
+export const restoreExploreLane = lane => lane === 'leads' ? 'leads' : 'all';
+
 const swedishDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Stockholm' });
 
 export function marketClock(now = Date.now()) {

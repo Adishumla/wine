@@ -1,5 +1,7 @@
-// Existing value score is the adjusted Vivino rating minus the median for the
-// same wine type within ±15% of its price per 750 ml (at least five peers).
+// The value score is the adjusted Vivino rating minus the rating expected from
+// the wine's peers: at least five other well-reviewed wines of the same type
+// and format at a similar price per 750 ml (pipeline/peers.py). Wines without
+// enough comparable peers have no value score.
 export const MIN_FIND_RATING = 4;
 export const MIN_FIND_REVIEWS = 100;
 export const MIN_FIND_EDGE = 0.12;

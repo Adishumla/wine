@@ -3,7 +3,8 @@ const clean = v => String(v ?? '').trim().toLowerCase();
 const same = (a,b) => !!clean(a) && clean(a) === clean(b);
 const yearOf = w => /^(19|20)\d\d$/.test(String(w.vint ?? '')) ? Number(w.vint) : null;
 const pack = w => w.vol <= 400 ? 'small' : w.vol <= 800 ? 'regular' : 'large';
-const sugar = w => Number.isFinite(w.sugar) ? w.sugar < .5 ? 0 : w.sugar < 1.2 ? 1 : w.sugar < 4.5 ? 2 : 3 : null;
+// A listed 0 can mean "not recorded", so treat it as unknown rather than dry.
+const sugar = w => Number.isFinite(w.sugar) && w.sugar > 0 ? w.sugar < .5 ? 0 : w.sugar < 1.2 ? 1 : w.sugar < 4.5 ? 2 : 3 : null;
 const names = w => [clean(w.prod), clean(w.title || w.name)];
 export const wineKey = w => JSON.stringify([String(w.art), String(w.vint ?? '')]);
 

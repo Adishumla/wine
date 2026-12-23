@@ -5,7 +5,7 @@ const VERSION = '__VERSION__'; // stamped at deploy, so every deploy installs a 
 const DEV = VERSION.startsWith('__');
 const SHELL = `shell-${VERSION}`;
 const PHOTOS = 'photos';
-const SHELL_FILES = ['index.html', 'app.js', 'data.js', 'vlist.js', 'fynd.js', 'buy.js', 'fynd-notes.js', 'style.css', 'manifest.webmanifest',
+const SHELL_FILES = ['index.html', 'app.js', 'data.js', 'vlist.js', 'fynd.js', 'buy.js', 'fynd-notes.js', 'stock.js', 'style.css', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/apple-touch-icon.png'];
 
 // Only a plain same-origin 200 is the real thing; a redirect (to the Access login) or an error is not.
@@ -46,7 +46,8 @@ async function networkFirst(request, cacheName, key) {
       await (await caches.open(cacheName)).put(key, r.clone());
       return r;
     }
-    return (await fromCache(cacheName, key)) ?? r; // e.g. signed out: saved data if there is any
+    if (r.redirected || r.type==='opaqueredirect' || r.status===401 || r.status===403 || (r.status>=300&&r.status<400)) return r;
+    return (await fromCache(cacheName, key)) ?? r;
   } catch (err) {
     const saved = await fromCache(cacheName, key);
     if (saved) return saved;

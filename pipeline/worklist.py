@@ -1,9 +1,11 @@
 """Review loop, step 2: the review queue, worked by hand on a local page.
 
 `build(n)` writes data/queue.html: wines asked for by article first, then open "Wrong match?" reports
-(reports.py), then up to n wines in the review band that nobody has checked, the most widely carried first (then
-the candidate's Vivino rating count). Each shows Systembolaget's facts beside the matcher's two best Vivino
-candidates, with links to open, and takes one answer: candidate 1 or 2 is right, neither, not on Vivino, or
+(reports.py), then up to n wines in the review band that nobody has checked, in the order of `prioritize`: likely
+matches that look good for their price, widely carried, reasonably priced or about to launch. That order is a
+worklist heuristic, not a probability; the candidate's unconfirmed rating is read from the local match evidence
+for sorting only and is never written, shown or logged. Each shows Systembolaget's facts beside the matcher's two
+best Vivino candidates, with links to open, and takes one answer: candidate 1 or 2 is right, neither, not on Vivino, or
 unsure, and optionally the right wine's Vivino link. The page holds Vivino data, so it stays in data/
 (gitignored) and is opened as a local file.
 
@@ -15,8 +17,12 @@ shows its rating (band "checked"). Reports resolved by the answers move to fixed
 
 from __future__ import annotations
 
+import collections
 import csv
+import datetime
 import json
+import math
+from bisect import bisect_left, bisect_right
 
 from . import reports, review, state, vivino
 from .net import DATA, Http, load_json
@@ -24,7 +30,105 @@ from .orders import catalog
 from .report import group_of
 
 
-def items(n: int, articles: list[str] | None = None) -> list[dict]:
+# Points per signal, each signal 0 to 1. Chosen by judgement, not fitted: see "Review queue order" in README.md.
+WEIGHTS = {"match": 35, "value": 25, "reach": 20, "launch": 10, "price": 10}
+PRIOR_RATINGS = 50  # a candidate's average is pulled toward the queue's mean as if by this many ratings
+LAUNCH_SOON, LAUNCH_RECENT = 60, 30  # days ahead, days since
+
+
+def _num(x) -> float | None:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _ranks(values: dict[str, tuple[str, float]]) -> dict[str, float]:
+    """Each (group, value)'s place in its group: 0 lowest, 1 highest, ties share the middle, 0.5 when alone."""
+    groups: dict[str, list[float]] = collections.defaultdict(list)
+    for g, v in values.values():
+        groups[g].append(v)
+    for vs in groups.values():
+        vs.sort()
+    out = {}
+    for a, (g, v) in values.items():
+        vs = groups[g]
+        out[a] = (bisect_left(vs, v) + bisect_right(vs, v) - 1) / 2 / (len(vs) - 1) if len(vs) > 1 else 0.5
+    return out
+
+
+def _launch(date: str | None, today: datetime.date) -> float:
+    """1 for a launch in the next LAUNCH_SOON days, 0.5 for one in the last LAUNCH_RECENT, otherwise 0."""
+    try:
+        ahead = (datetime.date.fromisoformat((date or "")[:10]) - today).days
+    except ValueError:
+        return 0.0
+    if 0 <= ahead <= LAUNCH_SOON:
+        return 1.0
+    return 0.5 if -LAUNCH_RECENT <= ahead < 0 else 0.0
+
+
+def prioritize(queue: list[str], current: dict[str, dict], details: dict[str, dict],
+               today: datetime.date) -> list[str]:
+    """The review band's articles, the most worthwhile checks first. Local evidence only; nothing is stored.
+
+    - match: the best candidate's matcher score and its lead over the runner-up, as ranks within this queue (so not
+      a probability), halved when the matcher noted a contradiction.
+    - value: the candidate's rating rank within its wine type against the price rank within the type, times match,
+      since the rating means nothing if the match is wrong. An average on few ratings is pulled toward the queue's
+      mean; without a rating the wine counts as middling, which leaves the price as the only proxy.
+    - reach: rank by number of stores; an upcoming wine no store counts yet gets at least the middle.
+    - launch: see _launch.
+    - price: full up to the type's median price per 750 ml, falling to 0 for the dearest; unknown is middling.
+
+    Ties: more stores, then more ratings, then article number.
+    """
+    arts = sorted(queue)
+    best = {a: (details.get(a) or {}).get("best") or {} for a in arts}
+    second = {a: (details.get(a) or {}).get("second") or {} for a in arts}
+    stores = {a: _num(current[a].get("ns")) or 0.0 for a in arts}
+    counts = {a: _num(best[a].get("algolia_count")) or 0.0 for a in arts}
+
+    def kind(a: str) -> str:
+        return current[a].get("categoryLevel2") or ""
+
+    totals = {a: t for a in arts if (t := _num(best[a].get("total"))) is not None}
+    score = _ranks({a: ("", t) for a, t in totals.items()})
+    lead = _ranks({a: ("", round(t - (_num(second[a].get("total")) or 0.0), 6)) for a, t in totals.items()})
+
+    prices = {}
+    for a, p in current.items():  # compared with every current wine of the type, not just the queue
+        price, volume = _num(p.get("price")), _num(p.get("volume"))
+        if price and price > 0:
+            prices[a] = (kind(a), price * 750 / (volume if volume and volume > 0 else 750))
+    price_rank = _ranks(prices)
+
+    averages = {a: v for a in arts if (v := _num(best[a].get("algolia_average"))) and v > 0 and counts[a] > 0}
+    mean = sum(averages.values()) / len(averages) if averages else 0.0
+    rating_rank = _ranks({a: (kind(a), (v * counts[a] + mean * PRIOR_RATINGS) / (counts[a] + PRIOR_RATINGS))
+                          for a, v in averages.items()})
+    reach_rank = _ranks({a: ("", stores[a]) for a in arts})
+
+    def points(a: str) -> float:
+        match = 0.7 * score.get(a, 0.0) + 0.3 * lead.get(a, 0.0)
+        if best[a].get("contradictions"):
+            match /= 2
+        launch = _launch(current[a].get("productLaunchDate"), today)
+        dear = price_rank.get(a, 0.5)
+        signals = {
+            "match": match,
+            "value": match * (0.5 + (rating_rank.get(a, 0.5) - dear) / 2),
+            "reach": max(reach_rank[a], 0.5) if launch == 1 and not stores[a] else reach_rank[a],
+            "launch": launch,
+            "price": min(1.0, 2 * (1 - dear)) if a in price_rank else 0.5,
+        }
+        return round(sum(WEIGHTS[k] * v for k, v in signals.items()), 6)
+
+    return sorted(arts, key=lambda a: (-points(a), -stores[a], -counts[a], a))
+
+
+def items(n: int, articles: list[str] | None = None, today: datetime.date | None = None) -> list[dict]:
     wines = review._wines()
     current = {str(p["productNumber"]): p for p in catalog().values()}
     details = load_json("match_details.json") if (DATA / "match_details.json").exists() else {}
@@ -37,10 +141,8 @@ def items(n: int, articles: list[str] | None = None) -> list[dict]:
         return (r["band"] == "review" and a not in ov and a in current and a in details
                 and (a, r["vivino_id"]) not in lab)
 
-    def reach(a: str) -> tuple:
-        return -(current[a].get("ns") or 0), -int((details[a].get("best") or {}).get("algolia_count") or 0), a
-
-    queue = sorted((a for a, r in matches.items() if unchecked(a, r)), key=reach)
+    queue = prioritize([a for a, r in matches.items() if unchecked(a, r)], current, details,
+                       today or datetime.date.today())
     order += [(a, "review") for a in queue[:n]]
     out, seen = [], set()
     for a, why in order:

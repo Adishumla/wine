@@ -1,11 +1,13 @@
 // Wine by Store: pick a Systembolaget store, filter and sort its wines by Vivino rating.
 // A rating shows only for an accepted or hand-set match; anything else is "no rating", never a guess.
 
-import { loadAll, loadStore, loadSidecar, norm, status } from './data.js';
+import { openSaved, fetchCore, complete, loadStore, loadSidecar, activate, persist, norm } from './data.js';
 import { VList } from './vlist.js';
-import { assessCatalogue, inFyndScope, launchPhase, marketClock } from './fynd.js';
+import { assessCatalogue, inFyndScope, launchPhase, marketClock, readSidecar, FYNDS, restoreFyndScope, restoreExploreLane } from './fynd.js';
 import { alternatives, tasteFit, wineKey } from './buy.js';
 import { explainRank, researchedNote } from './fynd-notes.js';
+import { checkLabel, checkText, combineStores, describeSnapshot, km, nearestStores, settleBounded, storeCheck,
+  summarizeNearby, specificShelf } from './stock.js';
 
 const $ = s => document.querySelector(s);
 const ROW_H = 76;
@@ -40,15 +42,22 @@ const store = {
 
 const S = { wines: [], stores: [], meta: {}, storeId: null, items: [], orders: {}, f: { ...DEFAULTS, ...store.get('filters'), q: '' },
   favs: new Set(store.get('favs') || []) };
-S.fyndScope = 'all';
+S.fyndScope = restoreFyndScope(store.get('fyndScope'));
 S.fyndRank = [];
+S.fyndBase = new Map(); // evidence before this phone's reports are applied
+S.fyndLeads = new Map(); // unrated wine -> producer evidence, from the nightly sidecar only
+S.exploreLane = restoreExploreLane(store.get('exploreLane'));
 S.fyndEvidence = new Map();
-const FYNDS = ['all', 'shelf', 'upcoming', 'explore'];
+const PARALLEL = 4;
 S.taste = store.get('taste.v1') || {};
 S.shelfItems = new Map();
 S.fyndReady = false;
 S.fyndPending = null;
 S.catalogReady = false;
+S.snap = null; // the snapshot on screen: S.wines, S.stores, S.meta and all stock belong to it
+S.next = null; // a complete newer one, waiting for an open dialog to close
+S.loaded = false; // the chosen store's wines are on screen
+let authLocked=store.get('authLocked')===true;
 const tasteExamples = () => S.wines.flatMap(w => S.taste[wineKey(w)] ? [{w, vote:S.taste[wineKey(w)]}] : []);
 const yearNow = () => Number(today.slice(0,4));
 const saveFavs = () => store.set('favs', [...S.favs]);
@@ -104,15 +113,10 @@ const compact = n => (n < 1000 ? String(n) : n < 10000 ? `${(n / 1000).toFixed(1
 const volume = ml => (ml >= 1000 ? `${nf1.format(ml / 1000)} l` : `${nf.format(ml)} ml`);
 const date = d => (d ? dateFmt.format(new Date(`${d}T12:00:00`)) : '');
 const tier = r => (r == null ? 'r0' : r >= 4.2 ? 'r5' : r >= 4.0 ? 'r4' : r >= 3.8 ? 'r3' : r >= 3.5 ? 'r2' : 'r1');
-const uncertainStore = s => !!(s?.stale || s?.partial || status.saved ||
-  (s?.chk && s.chk.slice(0, 10) < daysAgo(1)));
+const uncertainStore = s => storeCheck(s, clock.now).state !== 'fresh';
 const storeName = id => (id === MINE ? 'Any of my stores' : id === ORDERS ? 'Order only'
   : S.stores.find(s => s.id === id)?.name ?? id);
 const daysAgo = n => new Date(Date.parse(`${today}T12:00:00Z`) - n * 864e5).toISOString().slice(0, 10);
-const km = (lat1, lng1, lat2, lng2) => {
-  const r = Math.PI / 180, x = (lng2 - lng1) * r * Math.cos(((lat1 + lat2) / 2) * r), y = (lat2 - lat1) * r;
-  return 6371 * Math.hypot(x, y);
-};
 // Bottle photos: the 60 px copy on this site when the nightly has one (works offline), else Systembolaget's image
 // CDN (widths 20-800 px). The large detail photo always comes from the CDN, online only.
 const cdn = (id, width) => `https://product-cdn.systembolaget.se/productimages/${encodeURIComponent(id)}/${encodeURIComponent(id)}_${width}.webp`;
@@ -120,7 +124,6 @@ const thumb = w => (w.img ? `data/img/${encodeURIComponent(w.id)}.webp` : cdn(w.
 // The wine's own page on systembolaget.se (its canonical path: name slug and article number; the slug is optional),
 // so the phone can hand it to Systembolaget's app like the Vivino link.
 const sbUrl = w => `https://www.systembolaget.se/produkt/vin/${norm(w.name).replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${encodeURIComponent(w.art)}/`;
-const shortDate = t => t.slice(5).replace(/^(\d\d)-(\d\d)/, (_, mo, d) => `${+d}/${+mo}`); // "2026-09-27 21:10" -> "27/9 21:10"
 
 // Not launched yet: "arrives", even when bottles are already in the store (they can't be sold before launch day).
 const upcoming = it => launchPhase(it.w, clock) !== 'active';
@@ -133,11 +136,12 @@ function stockText(it) {
   if (it.uncertain) return it.stock == null ? 'Stock unconfirmed' : it.stock > 0
     ? `${nf.format(it.stock)} last seen in stock` : 'Last seen sold out';
   if (it.stock == null) return 'Not in store yet';
-  if (it.multi && it.stock > 0) {
-    const n = it.multi.filter(x => x.stock > 0).length;
-    return `${nf.format(it.stock)} in stock · ${n} ${n === 1 ? 'store' : 'stores'}`;
+  if (it.multi && it.freshStores) {
+    const n = it.freshStores;
+    return `${nf.format(it.stock)} in stock · ${n} ${n === 1 ? 'store' : 'stores'}`
+      + (it.seenStock ? ` · ${nf.format(it.seenStock)} more last seen` : '');
   }
-  return it.stock > 0 ? `${nf.format(it.stock)} in stock` : 'Sold out';
+  return it.stock > 0 ? `${nf.format(it.stock)} at last check` : 'Sold out at last check';
 }
 const stockClass = it => (it.order && !upcoming(it) ? 'order' : upcoming(it) || it.uncertain || it.stock == null ? 'soon' : it.stock > 0 ? 'ok' : 'out');
 
@@ -184,9 +188,32 @@ function passes(it, f, toks) {
   return !toks.length || toks.every(t => w.hay.includes(t));
 }
 
-function refreshFynd(rows) {
-  S.fyndEvidence = rows ? new Map(S.wines.map(w => [w, rows[wineKey(w)]])) : assessCatalogue(S.wines, yearNow());
+const DISPUTED = { state:'unscored', reason:'This match is reported and waiting for a check' };
+
+function refreshFynd(saved) {
+  if (saved) {
+    S.fyndBase = saved.evidence;
+    S.fyndLeads = saved.leads;
+  } else {
+    // Score the catalogue as published, so reporting or undoing a match never needs a second full run.
+    const published = S.wines.map(w => w.saved ? { ...w, ...w.saved } : w);
+    const scored = assessCatalogue(published, yearNow());
+    S.fyndBase = new Map(S.wines.map((w,i) => [w, scored.get(published[i])]));
+    S.fyndLeads = new Map();
+  }
   S.fyndReady = true;
+  rankFynd();
+}
+
+// A lead must not rest on a match this phone has reported.
+function leadFor(w) {
+  const lead = w.rating == null ? S.fyndLeads.get(w) : null;
+  return lead && !lead.from.some(x => x.saved) ? lead : null;
+}
+
+// Reported wines lose their own evidence at once; as peers they may still count until the nightly update.
+function rankFynd() {
+  S.fyndEvidence = new Map(S.wines.map(w => [w, w.saved ? DISPUTED : S.fyndBase.get(w)]));
   S.fyndRank = [...S.wines].sort((a,b) => {
     const ea = S.fyndEvidence.get(a), eb = S.fyndEvidence.get(b);
     const group = e => e.state === 'promising' ? 0 : e.state === 'ranked' ? 1 : 2;
@@ -194,26 +221,26 @@ function refreshFynd(rows) {
   });
 }
 
+// A sidecar is tied to the snapshot that initiated the request.
+async function fyndRows(snap) {
+  try {
+    const d = await loadSidecar(snap, 'fynd', snap.saved ? {requestTimeoutMs:1000} : {});
+    return readSidecar(d, snap.wines, {generation:snap.generation, year:yearNow()});
+  } catch (err) { if(err.code==='auth') throw err; return null; }
+}
+
 function ensureFynd() {
-  if (!S.catalogReady || S.fyndReady || S.fyndPending) return;
-  S.fyndPending = (async () => {
-    let rows = null;
-    if (!S.wines.some(w => w.saved)) {
-      try {
-        const d = await loadSidecar('fynd');
-        const ok = d?.schema === 1 && d.year === yearNow() && d.rows &&
-          S.wines.every(w => {
-            const e = d.rows[wineKey(w)];
-            return e?.state === 'unscored' && typeof e.reason === 'string'
-              || ['ranked','promising'].includes(e?.state) && Number.isFinite(e.edge) && Number.isFinite(e.median);
-          });
-        if (ok && !S.wines.some(w => w.saved)) rows = d.rows;
-      } catch { /* older or offline build: compute locally only when Fynd is opened */ }
-    }
-    if (!S.fyndReady) refreshFynd(rows);
-  })().catch(() => {
-    if (S.f.fynd) $('#summary').textContent = 'Could not load Fynd.';
+  const snap = S.snap;
+  if (!S.catalogReady || S.fyndReady || S.fyndPending === snap) return;
+  S.fyndPending = snap;
+  (async () => {
+    const rows = await fyndRows(snap);
+    if (S.snap === snap && !S.fyndReady) refreshFynd(rows);
+  })().catch(err => {
+    if (err.code==='auth' && S.snap===snap) { lockView(); return; }
+    if (S.snap === snap && S.f.fynd) $('#summary').textContent = 'Could not load Fynd.';
   }).finally(() => {
+    if (S.snap !== snap) return;
     S.fyndPending = null;
     if (S.f.fynd && S.fyndReady) apply({keepScroll:true});
   });
@@ -222,16 +249,20 @@ function ensureFynd() {
 function* fyndItems(filters, toks) {
   const local = S.shelfItems;
   const explore = S.fyndScope === 'explore';
-  const examples = explore ? tasteExamples() : [];
+  const leadsOnly = explore && S.exploreLane === 'leads';
+  const examples = explore && !leadsOnly ? tasteExamples() : []; // leads are never ordered by taste
   const matches = explore ? [] : null;
   for (const w of S.fyndRank) {
     if (!passes({w}, filters, toks)) continue; // filter before constructing visible rows
     if (explore && (w.rating != null || S.taste[wineKey(w)])) continue;
+    const lead = leadsOnly ? leadFor(w) : null;
+    if (leadsOnly && !lead) continue;
     const it = local.get(w.i);
     if (!inFyndScope(S.fyndScope, w, it, clock)) continue;
     const row = { ...(it || {w, stock:null, shelf:null, order:w.assortment === 'Ordervaror'}),
       fynd:true, elsewhere:!it || !!it.order };
     if (!explore) { yield row; continue; }
+    row.lead = lead;
     row.taste = examples.length ? tasteFit(w, examples, yearNow()) : null;
     matches.push(row);
   }
@@ -240,6 +271,9 @@ function* fyndItems(filters, toks) {
 
 function apply({ keepScroll = false } = {}) {
   const f = S.f;
+  store.set('fyndScope', S.fyndScope);
+  store.set('exploreLane', S.exploreLane);
+  if (!S.catalogReady) { syncControls(); return; } // the filters apply once there is something to filter
   if (f.fynd && !S.fyndReady) {
     list.setItems([]);
     $('#summary').textContent = 'Loading Fynd…';
@@ -265,12 +299,16 @@ function apply({ keepScroll = false } = {}) {
   $('#summary').textContent = f.fynd ? `${wineCount} · ${nf.format(evaluated)} ranked`
     : S.storeId ? `${wineCount} · ${nf.format(rated)} rated` : '';
   $('#fynd-note').hidden = !f.fynd;
-  $('#fynd-note').textContent = S.fyndScope === 'explore'
+  $('#fynd-note').textContent = S.fyndScope === 'explore' && S.exploreLane === 'leads'
+    ? 'Unrated wines whose listed producer has at least three other rated wines that score above similar bottles. This is a lead to investigate, not a producer identity verification, rating or Fynd pick. Listed by name.'
+    : S.fyndScope === 'explore'
     ? 'Unrated bottles, not quality picks. Mark a wine Would buy again to see similar styles first. Taste stays on this device.'
     : 'Fynd compares the whole catalogue. Promising value means better rated than similar wines at a similar price. Ratings may span vintages; wines without enough evidence are listed but not ranked.';
   $('#empty').hidden = out.length > 0 || (!S.storeId && !f.fynd);
-  $('#empty-text').textContent = f.fynd && S.fyndScope === 'shelf'
-    ? 'No confirmed shelf matches in the latest store snapshot.' : 'No wines match.';
+  $('#empty-text').textContent = f.fynd && S.fyndScope === 'explore' && S.exploreLane === 'leads'
+    ? 'No producer leads match. They come from the nightly update and may be unavailable offline.'
+    : f.fynd && S.fyndScope === 'shelf'
+    ? (!S.storeId || S.storeId === ORDERS ? 'Pick a store to see what it had on the shelf.' : 'No recent shelf matches in the latest store snapshot.') : 'No wines match.';
   const freshness = $('#fresh');
   freshness.hidden = f.fynd && S.fyndScope !== 'shelf';
   $('#note').hidden = !S.showStockNote || (f.fynd && S.fyndScope !== 'shelf');
@@ -310,6 +348,9 @@ function syncControls() {
   $('#quick').hidden = S.f.fynd;
   $('#buy-today').setAttribute('aria-pressed',String(S.f.fynd && S.fyndScope === 'shelf'));
   const explore = S.f.fynd && S.fyndScope === 'explore';
+  $('#explore-lanes').hidden = !explore;
+  for (const b of document.querySelectorAll('[data-explore-lane]'))
+    b.setAttribute('aria-pressed', String(b.dataset.exploreLane === S.exploreLane));
   for (const key of ['rating','count']) $('#'+key).closest('label').hidden = explore;
   $('button[data-key=rated]').hidden = explore;
   $('#sort').closest('label').hidden = S.f.fynd;
@@ -342,7 +383,6 @@ $('#quick').addEventListener('click', e => {
 });
 $('#fynd-switch').addEventListener('click', () => {
   S.f = { ...S.f, fynd: !S.f.fynd, gems:false, newdays:0 };
-  if (S.f.fynd) S.fyndScope = 'all';
   buildOptions();
   apply();
 });
@@ -358,6 +398,13 @@ $('#fynd-scopes').addEventListener('click', e => {
   if (!b || !FYNDS.includes(b.dataset.fyndScope)) return;
   S.fyndScope = b.dataset.fyndScope;
   if (S.fyndScope === 'shelf' && !S.storeId) $('#store-btn').click();
+  apply();
+});
+
+$('#explore-lanes').addEventListener('click', e => {
+  const b = e.target.closest('[data-explore-lane]');
+  if (!b) return;
+  S.exploreLane = b.dataset.exploreLane;
   apply();
 });
 
@@ -413,7 +460,7 @@ const list = new VList($('#list'), ROW_H, () => {
   f.n.textContent = w.name;
   f.t.textContent = w.thin || '';
   const e = it.fynd ? S.fyndEvidence.get(w) : null;
-  const hint = it.taste ? 'Matches your taste' : e?.state === 'promising' ? 'Promising value' : e?.state === 'unscored' ? 'Not enough evidence' : '';
+  const hint = it.lead ? 'Producer lead, unrated' : it.taste ? 'Matches your taste' : e?.state === 'promising' ? 'Promising value' : e?.state === 'unscored' ? 'Not enough evidence' : '';
   f.sub.textContent = [w.prod, w.vint, hint || w.country].filter(Boolean).join(' · ');
   f.stock.className = `stock ${stockClass(it)}`;
   f.st.textContent = stockText(it);
@@ -439,7 +486,10 @@ function openDialog(dlg) {
   history.pushState({ dlg: dlg.id }, '');
 }
 for (const dlg of document.querySelectorAll('dialog')) {
-  dlg.addEventListener('close', () => { if (history.state?.dlg === dlg.id) history.back(); });
+  dlg.addEventListener('close', () => {
+    if (history.state?.dlg === dlg.id) history.back();
+    void swapWhenClear(); // an update may have waited for this
+  });
   dlg.addEventListener('click', e => { if (e.target === dlg || e.target.closest('.close')) dlg.close(); });
 }
 addEventListener('popstate', () => { for (const d of document.querySelectorAll('dialog[open]')) d.close(); });
@@ -448,6 +498,7 @@ addEventListener('popstate', () => { for (const d of document.querySelectorAll('
 $('#detail').addEventListener('click', e => {
   const it = S.detailItem, w = it?.w;
   if (!w) return;
+  if (e.target.closest('[data-near]')) { void findNear(w); return; }
   const alternative = e.target.closest('[data-alternative]');
   if (alternative) {
     const next = S.shelfItems.get(Number(alternative.dataset.alternative));
@@ -474,7 +525,7 @@ $('#detail').addEventListener('click', e => {
   } else return;
   saveReports();
   S.orders = {};
-  if (S.fyndReady) refreshFynd();
+  if (S.fyndReady) rankFynd();
   apply({ keepScroll: true });
   openDetail(it);
 });
@@ -518,39 +569,43 @@ function renderStores() {
 
 // Store compare: favourites and the nearest stores (GPS, asked only now), ranked by wines matching the filters.
 async function compareStores() {
-  const box = $('#store-list');
+  const box = $('#store-list'), snap = S.snap; // one snapshot throughout, even if an update arrives meanwhile
+  if (!snap) return;
   box.innerHTML = '<p class="empty">Comparing…</p>';
   const pos = await new Promise(res => {
     if (!navigator.geolocation) return res(null);
     navigator.geolocation.getCurrentPosition(p => res(p.coords), () => res(null), { maximumAge: 600000, timeout: 10000 });
   });
-  const dist = s => (pos && s.lat != null ? km(pos.latitude, pos.longitude, s.lat, s.lng) : null);
-  const cands = new Set(S.stores.filter(s => S.favs.has(s.id)));
-  if (pos) for (const s of S.stores.filter(s => s.lat != null).sort((a, b) => dist(a) - dist(b)).slice(0, 10)) cands.add(s);
+  const dist = s => (pos && Number.isFinite(s.lat) && Number.isFinite(s.lng) ? km(pos.latitude, pos.longitude, s.lat, s.lng) : null);
+  const cands = new Set(snap.stores.filter(s => S.favs.has(s.id)));
+  if (pos) for (const s of snap.stores.filter(s => Number.isFinite(s.lat)&&Number.isFinite(s.lng)).sort((a, b) => dist(a) - dist(b)).slice(0, 10)) cands.add(s);
   if (!cands.size) {
     box.innerHTML = '<p class="empty">Allow location, or pin stores with ☆, to compare.</p>';
     return;
   }
   const toks = norm(S.f.q).split(/\s+/).filter(Boolean);
+  const fyndMode=S.f.fynd && S.fyndReady && S.fyndScope!=='explore';
   const rows = await Promise.all([...cands].map(async s => {
-    const availability = await availOf(s.id).catch(() => null);
-    const uncertain = availability?.saved || uncertainStore(s);
+    const availability = await availOf(s.id, snap).catch(() => null);
+    const uncertain = uncertainStore(s);
     let n = null;
     if (availability) {
       n = 0;
-      for (const [i, [stock, shelf]] of availability.map) {
-        if (passes({ w: S.wines[i], stock, shelf, uncertain }, S.f, toks)) n++;
+      for (const [i, [stock, shelf]] of availability) {
+        const w=snap.wines[i], item={w,stock,shelf,uncertain};
+        if (passes(item,S.f,toks) && (!fyndMode || (inFyndScope('shelf',w,item,clock) && S.fyndEvidence.get(w)?.state==='promising'))) n++;
       }
     }
     return { s, n, uncertain, d: dist(s) };
   }));
+  if (S.snap !== snap || !$('#store-dlg').open) return;
   rows.sort((a, b) => Number(a.n == null) - Number(b.n == null) || Number(!!a.uncertain) - Number(!!b.uncertain)
     || (b.n ?? -1) - (a.n ?? -1) || (a.d ?? 1e9) - (b.d ?? 1e9));
-  box.innerHTML = '<h3 class="sl-head">Wines matching your filters</h3>' + rows.map(({ s, n, d, uncertain }) => `<div class="store-row">
+  box.innerHTML = (fyndMode ? '<h3 class="sl-head">Promising Fynd picks at recent checks</h3>' : '<h3 class="sl-head">Wines matching your filters</h3>') + rows.map(({ s, n, d, uncertain }) => `<div class="store-row">
     <button type="button" class="store${s.id === S.storeId ? ' current' : ''}" data-id="${esc(s.id)}">
       <span class="sn">${esc(s.name)}${S.favs.has(s.id) ? ' ★' : ''}</span>
       <span class="sa">${esc([s.town, d != null ? `${nf1.format(d)} km` : ''].filter(Boolean).join(' · '))}</span>
-      <span class="sw">${n == null ? 'couldn’t load' : `${nf.format(n)} ${n === 1 ? 'wine' : 'wines'}${uncertain ? ' (last checked)' : ''}`}</span>
+      <span class="sw">${n == null ? 'couldn’t load' : `${nf.format(n)} ${n === 1 ? 'wine' : 'wines'}${uncertain ? ' last seen' : ''}`}</span>
     </button></div>`).join('');
 }
 $('#compare-btn').addEventListener('click', compareStores);
@@ -574,6 +629,7 @@ $('#nearest-store').addEventListener('click', () => {
 });
 
 $('#store-btn').addEventListener('click', () => {
+  if (!S.catalogReady) return;
   $('#store-q').value = '';
   $('#store-locate-status').textContent = '';
   renderStores();
@@ -589,7 +645,11 @@ $('#store-list').addEventListener('click', e => {
   const f = e.target.closest('.fav');
   if (f) {
     const id = f.dataset.fav;
-    if (S.favs.has(id)) S.favs.delete(id); else S.favs.add(id);
+    if (S.favs.has(id)) S.favs.delete(id);
+    else {
+      S.favs.add(id);
+      availOf(id).catch(() => {}); // saved now, so "Any of my stores" still opens offline
+    }
     saveFavs();
     renderStores();
     return;
@@ -600,38 +660,52 @@ $('#store-list').addEventListener('click', e => {
   pickStore(b.dataset.id);
 });
 
-// A store's wines, loaded once per session: wine index -> [stock, shelf] (stock null = not stocked yet).
-const avail = new Map();
-function availOf(sid) {
-  if (!avail.has(sid)) {
-    avail.set(sid, loadStore(sid)
-      .then(({ rows, saved }) => ({ saved, map: new Map(rows.map(([i, stock, shelf]) => [i, [stock, shelf]])) }))
-      .catch(err => { avail.delete(sid); throw err; }));
-  }
-  return avail.get(sid);
+// The stores whose stock a snapshot must have before the chosen view is complete. Always worked out afresh, so the
+// latest choice counts.
+function needed(snap) {
+  const known = id => snap.stores.some(s => s.id === id);
+  if (S.storeId === MINE) return [...S.favs].filter(known);
+  if (S.storeId === ORDERS) return snap.meta.orders ? [ORDERS] : [];
+  return known(S.storeId) ? [S.storeId] : [];
 }
+const ready = snap => needed(snap).every(id => snap.stock.has(id));
 
-// "Any of my stores": every wine carried by a pinned store; stock is the total over those stores.
-async function mineItems() {
-  const ids = [...S.favs].filter(id => S.stores.some(s => s.id === id));
-  const maps = await Promise.all(ids.map(availOf));
-  const by = new Map();
-  maps.forEach(({ map, saved }, k) => {
-    for (const [i, [stock, shelf]] of map) {
-      let it = by.get(i);
-      if (!it) by.set(i, (it = { w: S.wines[i], stock: null, shelf: null, multi: [] }));
-      it.multi.push({ id: ids[k], stock, shelf });
-      it.uncertain ||= saved || uncertainStore(S.stores.find(s => s.id === ids[k]));
-      if (stock != null) it.stock = (it.stock ?? 0) + Math.max(0, stock);
-    }
+// A store's wines, loaded once per snapshot: wine index -> [stock, shelf] (stock null = not stocked yet).
+function availOf(sid, snap = S.snap) {
+  return loadStore(snap, sid).catch(err => {
+    if (err.code==='auth' && snap===S.snap) lockView();
+    if (err.code === 'generation' && snap === S.snap) void refresh(true); // the site has a newer snapshot
+    throw err;
   });
-  return [...by.values()];
 }
 
+// The chosen store's rows, from stock already loaded.
+function storeItems() {
+  const { stock: loaded } = S.snap, id = S.storeId;
+  if (id !== MINE) {
+    const uncertain = id !== ORDERS && uncertainStore(S.stores.find(s => s.id === id));
+    return [...(loaded.get(id) ?? [])].map(([i, [stock, shelf]]) =>
+      ({ w: S.wines[i], stock, shelf:specificShelf(shelf), order: id === ORDERS, uncertain }));
+  }
+  const by = new Map(), ids=needed(S.snap), incomplete=ids.some(sid=>!loaded.has(sid));
+  for (const sid of ids) {
+    const uncertain = uncertainStore(S.stores.find(s => s.id === sid));
+    for (const [i, [stock, shelf]] of loaded.get(sid) ?? []) {
+      if (!by.has(i)) by.set(i,[]);
+      by.get(i).push({id:sid,stock,shelf:specificShelf(shelf),uncertain});
+    }
+  }
+  return [...by].map(([i,multi])=>({w:S.wines[i],shelf:null,multi,...combineStores(multi,{incomplete})}));
+}
+
+const partialMine = snap => S.storeId === MINE && needed(snap).some(id=>snap.stock.has(id));
 async function pickStore(id) {
+  const snap = S.snap;
+  if (!snap) return;
   S.storeId = id;
+  if (ready(snap)) { renderStore(); return; }
+  S.loaded = false;
   S.showStockNote = false;
-  store.set('store', id);
   $('#store-name').textContent = storeName(id);
   $('#summary').textContent = 'Loading…';
   $('#note').hidden = true;
@@ -641,39 +715,51 @@ async function pickStore(id) {
   S.shelfItems = new Map();
   S.orders = {};
   list.setItems([]);
-  let items;
-  const st = S.stores.find(s => s.id === id);
-  try {
-    if (id === MINE) items = await mineItems();
-    else {
-      const { map, saved } = await availOf(id);
-      items = [...map].map(([i, [stock, shelf]]) => ({ w: S.wines[i], stock, shelf, order: id === ORDERS,
-        uncertain: saved || uncertainStore(st) }));
-    }
-  } catch (err) {
-    if (S.storeId === id) {
-      if (S.f.fynd && S.fyndScope !== 'shelf') apply();
-      else $('#summary').textContent = "Couldn't load this store. Pick it again to retry.";
-    }
-    return;
-  }
-  if (S.storeId !== id) return; // another store was picked meanwhile
+  // Another store or snapshot took over. Partial pinned results may show immediately, but never replace the
+  // complete offline marker until all chosen stores have matching stock.
+  const changed=()=>S.storeId!==id||S.snap!==snap;
+  if (partialMine(snap)) renderStore();
+  const ids=needed(snap).filter(sid=>!snap.stock.has(sid));
+  const results=await settleBounded(ids,PARALLEL,sid=>availOf(sid,snap),{active:()=>!changed()});
+  if (changed()) return;
+  if (results.some(r=>r?.error?.code==='generation')) await refresh(true);
+  if (changed()) return;
+  if (ready(snap)||partialMine(snap)) { renderStore(); return; }
+  if (S.next) return;
+  if (S.f.fynd && S.fyndScope !== 'shelf') apply();
+  else $('#summary').textContent = "Couldn't load this store. Pick it again to retry.";
+}
+
+// Show the chosen store from loaded stock, in one step.
+function renderStore({ keepScroll = false } = {}) {
+  const id = S.storeId, st = S.stores.find(s => s.id === id), items = storeItems();
+  S.loaded = true;
+  const failed=id===MINE?needed(S.snap).filter(sid=>!S.snap.stock.has(sid)):[];
+  if (ready(S.snap)) store.set('store', id); // don't remember an incomplete selection over a usable offline view
+  $('#store-name').textContent = storeName(id);
   S.items = items;
   S.shelfItems = new Map(items.map(item => [item.w.i,item]));
   S.orders = {};
-  const note = $('#note');
-  const mixed = id === MINE && items.some(it => it.uncertain);
-  const old = st && (uncertainStore(st) || items.some(it => it.uncertain));
-  S.showStockNote = !!(old || mixed || st?.partial);
-  note.textContent = old && !st?.partial
-    ? `Showing this store’s last confirmed list, from ${st.chk ?? 'an earlier run'}.`
-    : mixed ? 'Some pinned stores have saved or incomplete stock; totals may be out of date.'
-    : 'This store’s list may be missing a few wines: the last update couldn’t check it.';
-  $('#fresh').textContent = st?.chk ? `Stock ${shortDate(st.chk)}`
-    : id === ORDERS && S.meta.orders?.checked_at ? `Range ${shortDate(S.meta.orders.checked_at)}` : '';
-  $('button[data-key=stock]').textContent = old || mixed ? 'Last seen in stock' : 'In stock';
+  const notes = [];
+  const old = !!st && uncertainStore(st);
+  const when = st ? checkLabel(st.chk, clock.now) : '';
+  if (old) {
+    notes.push(st.partial
+      ? `This store’s last check (${when}) was incomplete: wines may be missing, and stock is shown as last seen.`
+      : `This store was last checked ${when}. Its stock is shown as last seen, not confirmed.`);
+  }
+  const unsure = id === MINE
+    ? S.stores.filter(s => S.favs.has(s.id) && !failed.includes(s.id) && uncertainStore(s)).map(s => s.name) : [];
+  if (unsure.length) notes.push(`No recent complete check for ${unsure.join(', ')}: stock there is shown as last seen, not in the totals.`);
+  if (failed.length) notes.push(`Couldn’t load ${failed.map(storeName).join(', ')}; stock there isn’t included.`);
+  S.showStockNote = notes.length > 0;
+  $('#note').textContent = notes.join(' ');
+  $('#fresh').textContent = st ? `${old ? 'Last checked' : 'Checked'} ${when}`
+    : id === ORDERS && S.meta.orders?.checked_at ? `Range checked ${checkLabel(S.meta.orders.checked_at, clock.now)}` : '';
+  $('button[data-key=stock]').textContent = old ? 'Last seen in stock' : unsure.length ? 'In stock or last seen' : 'In stock';
   buildOptions();
-  apply();
+  apply({ keepScroll });
+  if (ready(S.snap)) void persist(S.snap); // complete view only
 }
 
 // ---------- detail
@@ -706,8 +792,10 @@ function matchText(w) {
 function openDetail(it) {
   const w = it.w;
   const here = it.fynd && it.elsewhere && !it.order ? 'Catalogue' : storeName(S.storeId);
+  const st = S.stores.find(s => s.id === S.storeId);
   const evidence = S.fyndEvidence.get(w);
-  const explanation = explainRank(w,evidence), note = researchedNote(w,today);
+  const explanation = explainRank(w,evidence), note = researchedNote(w,today), lead = leadFor(w);
+  const disputedPeers = !!evidence && evidence.state !== 'unscored' && S.wines.some(x => x.saved);
   const picked = alternatives(w,S.items,{year:yearNow(),maxPrice:S.f.price,
     onShelf:(other,row) => inFyndScope('shelf',other,row,clock), evidence:other => S.fyndEvidence.get(other)});
   const cheaper = picked.find(x => x.it.w.price < w.price);
@@ -716,7 +804,7 @@ function openDetail(it) {
   const facts = [
     ['Country', w.country], ['Region', w.region], ['Grapes', w.grapes.join(', ')], ['Style', w.style],
     ['Listed vintage', w.vint], ['Volume', w.vol && volume(w.vol)], ['Alcohol', w.abv != null && `${nf1.format(w.abv)} %`],
-    ['Sugar', w.sugar != null && `${nf1.format(w.sugar * 10)} g/l`], ['Packaging', w.packaging],
+    ['Sugar', w.sugar > 0 && `${nf1.format(w.sugar * 10)} g/l`], ['Packaging', w.packaging],
     ['Assortment', w.assortment], ['Organic', w.organic && 'Yes'], ['Launched', date(w.launched)],
     ['Article no.', w.art], ['Stores', w.stores && `Carried by ${nf.format(w.stores)} stores`],
   ].filter(([, v]) => v);
@@ -738,12 +826,20 @@ function openDetail(it) {
       <div class="card stock ${stockClass(it)}">
         <div class="k">${esc(here)}</div>
         <div class="v">${esc(stockText(it))}</div>
-        <div class="s">${it.order ? `<a href="${esc(sbUrl(w))}" target="_blank" rel="noopener">Order on systembolaget.se</a>, pick up in any store` : (it.uncertain || (it.fynd && it.elsewhere)) ? `<a href="${esc(sbUrl(w))}" target="_blank" rel="noopener">Check current stock at Systembolaget</a>` : it.multi ? 'Per store below' : it.shelf ? `Shelf ${esc(it.shelf)}` : it.stock == null ? 'Not stocked yet' : 'No shelf listed'}</div>
+        <div class="s">${it.order ? `<a href="${esc(sbUrl(w))}" target="_blank" rel="noopener">Order on systembolaget.se</a>, pick up in any store` : (it.uncertain || (it.fynd && it.elsewhere)) ? `${it.uncertain && st ? `${esc(checkText(st, clock.now))}. ` : ''}<a href="${esc(sbUrl(w))}" target="_blank" rel="noopener">Check current stock at Systembolaget</a>` : it.multi ? 'Per store below' : it.shelf ? `Shelf ${esc(it.shelf)}` : it.stock == null ? 'Not stocked yet' : 'No shelf listed'}</div>
       </div>
       ${ratingCard(w)}
     </div>
+    <section class="yours near" aria-label="Nearby stores">
+      <button class="compare-btn" type="button" data-near>Find near me</button>
+      <p class="meta" id="near-status" role="status"></p>
+      <div id="near-list"></div>
+    </section>
     ${explanation ? `<section class="note"><strong>${esc(explanation.title)}</strong> · ${esc(explanation.text)}
-      ${explanation.caveat ? `<p class="meta">${esc(explanation.caveat)}</p>` : ''}</section>` : ''}
+      ${explanation.caveat ? `<p class="meta">${esc(explanation.caveat)}</p>` : ''}
+      ${disputedPeers ? '<p class="meta">A match you reported may still count among these peers until the nightly update.</p>' : ''}</section>` : ''}
+    ${lead ? `<section class="note"><strong>Producer lead, unrated</strong> · ${lead.above} of ${lead.of} comparable rated wines listed under ${esc(w.prod)} score above similar bottles at similar prices.
+      <p class="meta">Compared: ${esc(lead.from.slice(0,5).map(x => x.title || x.name).join(', '))}${lead.of > 5 ? ' and others' : ''}. The listed name may be an importer, and their ratings may span vintages. This wine has no rating of its own, and this is not a Fynd pick.</p></section>` : ''}
     ${note ? `<section class="note"><strong>Research note · ${esc(note.vintage)}</strong>
       <p>${esc(note.text)}</p><p class="meta"><a href="${esc(note.url)}" target="_blank" rel="noopener">${esc(note.source)}</a>
       · Checked ${esc(date(note.checked))}. Not a stock check.</p></section>` : ''}
@@ -752,10 +848,13 @@ function openDetail(it) {
     ${picked.length ? `<section class="yours"><h3>Similar bottles at your store</h3>
       ${cheaper ? `<p class="meta">${esc(price(w.price-cheaper.it.w.price))} less for ${esc(cheaper.it.w.title)}. ${esc(cheaper.reasons.join(', '))}.</p>` : ''}
       ${picked.map(({it:alt,reasons}) => `<div class="ys"><button class="linkbtn" type="button" data-alternative="${alt.w.i}">${esc(alt.w.title)}</button><span>${esc(price(alt.w.price))}</span></div><p class="meta">${esc(reasons.join(' · '))} · ${esc(stockText(alt))}</p>`).join('')}</section>` : ''}
-    <div class="chips" role="group" aria-label="Your taste, saved on this device">
-      <button class="chip" type="button" data-taste="again" aria-pressed="${myVote === 'again'}">Would buy again</button>
-      <button class="chip" type="button" data-taste="not-style" aria-pressed="${myVote === 'not-style'}">Not my style</button>
-    </div>
+    <section class="yours"><h3>Your taste</h3>
+      <div class="chips" role="group" aria-label="Your taste, saved on this device">
+        <button class="chip" type="button" data-taste="again" aria-pressed="${myVote === 'again'}">Would buy again</button>
+        <button class="chip" type="button" data-taste="not-style" aria-pressed="${myVote === 'not-style'}">Not my style</button>
+      </div>
+      <p class="meta">About your style, not the wine’s quality. It only guides exploring unrated bottles, never ratings or rankings. Saved on this device.</p>
+    </section>
     <div class="yours" id="yours" data-w="${w.i}" hidden></div>
     <p class="match">${matchText(w)}</p>
     <dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
@@ -764,12 +863,79 @@ function openDetail(it) {
       ${w.viv && RATED.has(w.band) ? `<a href="https://www.vivino.com/w/${encodeURIComponent(w.viv)}" target="_blank" rel="noopener">vivino.com</a>` : ''}
     </div>
     ${reportLine(w)}
-    ${it.fynd && it.elsewhere ? '' : `<p class="meta">Stock checked ${esc(S.stores.find(s => s.id === S.storeId)?.chk ?? S.meta.stock_checked_at)}.</p>`}`;
+    ${it.fynd && it.elsewhere ? '' : `<p class="meta">${esc(st ? `${checkText(st, clock.now)}. A snapshot, not live stock.`
+      : S.storeId === MINE ? 'Each store’s check time is listed under Your stores. Snapshots, not live stock.'
+      : `Range checked ${checkLabel(S.meta.orders?.checked_at, clock.now)}.`)}</p>`}`;
   S.detailItem = it;
+  if (S.nearby?.w !== w) S.nearby = null; // another wine: drop the old lookup; the same wine redrawn keeps it
+  renderNear();
   openDialog($('#detail-dlg'));
   $('#detail').scrollTop = 0;
   fillYours(it);
 }
+
+const SNAP_CLASS = { positive: 'ok', seen: 'soon', early: 'soon', unknown: 'soon', out: 'out', absent: 'out' };
+
+function storeStockRow(s, snap, d = null) {
+  const place = [d != null ? `${nf1.format(d)} km` : '', s.town].filter(Boolean).join(' · ');
+  return `<div class="ys"><span>${esc(s.name)}<small>${esc(place)}</small></span>
+    <span class="v ${SNAP_CLASS[snap.kind] ?? ''}">${esc(snap.text + (snap.shelf ? ` · Shelf ${snap.shelf}` : ''))}
+      <small>${esc(snap.check)}</small></span></div>`;
+}
+
+// "Find near me": this wine's last snapshot in the 10 nearest stores. Location is asked for only on the tap, used on
+// the phone to sort the store list, and not kept. Without it, the pinned stores are shown instead.
+const NEAR_STORES = 10;
+
+const locate = () => new Promise(resolve => {
+  if (!navigator.geolocation) { resolve({ coords: null, denied: false }); return; }
+  navigator.geolocation.getCurrentPosition(p => resolve({ coords: p.coords, denied: false }),
+    err => resolve({ coords: null, denied: err?.code === 1 }), { maximumAge: 600000, timeout: 10000 });
+});
+
+async function findNear(w) {
+  const view = { w, generation: S.meta.generation, phase: 'locating', located: false, denied: false, rows: [] };
+  S.nearby = view;
+  // Another wine, a closed sheet, a second tap or new data: this lookup's late answers no longer count.
+  const snap=S.snap;
+  const current = () => S.nearby === view && S.snap===snap && S.meta.generation === view.generation && $('#detail-dlg').open;
+  renderNear();
+  const { coords, denied } = await locate();
+  if (!current()) return;
+  const near = nearestStores(S.stores, coords, NEAR_STORES);
+  view.located = near.length > 0;
+  view.denied = denied;
+  view.rows = view.located ? near : S.stores.filter(s => S.favs.has(s.id)).map(s => ({ store: s, d: null }));
+  view.phase = 'loading';
+  renderNear();
+  await settleBounded(view.rows, PARALLEL, row => availOf(row.store.id,snap), {
+    active: current,
+    onSettled: (result, k) => {
+      view.rows[k].result = result;
+      if (current()) renderNear();
+    },
+  });
+  if (!current()) return;
+  view.phase = 'done';
+  renderNear();
+}
+
+function renderNear() {
+  const view = S.nearby, box = $('#near-list');
+  if (!view || !box) return;
+  const onSale = launchPhase(view.w, clock) === 'active';
+  const rows = view.rows.map(({ store: s, d, result }) => ({ s, d, snap: result
+    ? describeSnapshot(s, { ok: result.ok, row: result.value?.get(view.w.i) }, clock.now, onSale)
+    : { kind: 'loading', text: 'Checking…', shelf: null, check: '' } }));
+  const why = view.located ? '' : view.denied ? 'Location access was denied. ' : 'Couldn’t use your location. ';
+  $('#near-status').textContent = view.phase === 'locating' ? 'Finding your location…'
+    : !rows.length ? `${why}Allow location for this site, or pin stores with ☆ in the store picker to check those.`
+    : view.phase === 'loading' ? `${why}Checking ${view.located ? 'the nearest' : 'your pinned'} stores…`
+    : `${why}${view.located ? '' : 'Showing your pinned stores. '}${summarizeNearby(rows.map(r => r.snap))}`;
+  box.innerHTML = rows.length ? rows.map(r => storeStockRow(r.s, r.snap, r.d)).join('')
+    + '<p class="meta">Store snapshots, not live stock. The vintage on the shelf isn’t verified.</p>' : '';
+}
+$('#detail-dlg').addEventListener('close', () => { S.nearby = null; });
 
 // Stock and shelf for this wine in each pinned store (other than the one shown).
 async function fillYours(it) {
@@ -778,53 +944,226 @@ async function fillYours(it) {
   if (!ids.length || !el) return;
   el.hidden = false;
   el.innerHTML = '<h3>Your stores</h3><p class="meta">Loading…</p>';
-  const maps = await Promise.all(ids.map(id => availOf(id).catch(() => null)));
-  if (!el.isConnected || el.dataset.w !== String(it.w.i)) return; // another wine opened meanwhile
-  el.innerHTML = '<h3>Your stores</h3>' + ids.map((id, k) => {
-    const v = maps[k]?.map.get(it.w.i);
-    const uncertain = maps[k]?.saved || uncertainStore(S.stores.find(s => s.id === id));
-    const one = v ? { w: it.w, stock: v[0], shelf: v[1], uncertain } : null;
-    const text = !maps[k] ? 'Couldn’t load' : !one ? uncertain ? 'Stock unconfirmed' : 'Not carried' : stockText(one) + (one.shelf && !uncertain ? ` · Shelf ${one.shelf}` : '');
-    return `<div class="ys"><span>${esc(storeName(id))}</span><span class="v ${one ? stockClass(one) : ''}">${esc(text)}</span></div>`;
+  const snap=S.snap;
+  const results=await settleBounded(ids,PARALLEL,id=>availOf(id,snap));
+  const maps=results.map(r=>r?.ok?r.value:null);
+  if (!el.isConnected || S.detailItem !== it || !$('#detail-dlg').open || el.dataset.w !== String(it.w.i)) return; // another wine opened meanwhile
+  const onSale=launchPhase(it.w,clock)==='active';
+  el.innerHTML = '<h3>Your stores</h3>' + ids.map((id,k)=>{
+    const st=S.stores.find(x=>x.id===id);
+    return storeStockRow(st,describeSnapshot(st,{ok:!!maps[k],row:maps[k]?.get(it.w.i)},clock.now,onSale));
   }).join('');
 }
 
 // ---------- start
 
-async function start() {
-  const help = $('#startup-help');
-  try {
-    Object.assign(S, await loadAll());
-    for (const s of S.stores) s.hay = norm(`${s.name} ${s.address || ''} ${s.town} ${s.id}`);
+// The saved snapshot opens at once; the site is checked in the background. A newer snapshot replaces the one on screen
+// only when its catalogue and the chosen store's stock have both arrived, in one synchronous step.
+
+const CHECK_MS = 30 * 60_000; // how long a successful check lasts
+const RETRY_MS = 5 * 60_000; // after a failed or incomplete one
+const UNREACHABLE = "Couldn't reach the site (offline or signed out)";
+const INCOMPLETE = "The latest update couldn't be loaded completely";
+let refreshing = null, nextCheck = 0, booted = false;
+
+// Run a re-render, then put the first visible wine (or the next one that is still listed) back where it was.
+function keepPlace(render) {
+  const listTop = () => $('#list').getBoundingClientRect().top;
+  const top = listTop();
+  const from = Math.floor((Math.max(0, $('.top').getBoundingClientRect().bottom) - top) / ROW_H);
+  const before = scrollY > 0 && from >= 0
+    ? list.items.slice(from, from + 20).map((it, k) => ({ id: it.w.id, y: top + (from + k) * ROW_H })) : [];
+  render();
+  if (!before.length) return;
+  const at = new Map(list.items.map((it, i) => [it.w.id, i]));
+  const anchor = before.find(b => at.has(b.id));
+  if (anchor) scrollBy(0, listTop() + at.get(anchor.id) * ROW_H - anchor.y);
+}
+
+// Explicit denial is different from offline: clear rendered data and require an authenticated request before
+// reopening a saved view. The nonsecret flag prevents an offline reload after a known sign-out.
+function lockView() {
+  authLocked=true;
+  store.set('authLocked',true);
+  activate(null);
+  Object.assign(S,{snap:null,next:null,loaded:false,catalogReady:false,wines:[],stores:[],meta:{},items:[],
+    shelfItems:new Map(),orders:{},fyndReady:false,fyndPending:null,fyndRank:[],fyndEvidence:new Map(),
+    fyndBase:new Map(),fyndLeads:new Map(),detailItem:null,nearby:null,showStockNote:false});
+  for (const dlg of document.querySelectorAll('dialog[open]')) dlg.close();
+  list.setItems([]);
+  // The virtual rows may be recycled but hidden; remove their previous text as well.
+  for (const row of list.pool) row.remove();
+  list.pool=[];
+  $('#detail').textContent='';
+  $('#store-list').textContent='';
+  $('#store-meta').textContent='';
+  $('#store-name').textContent='Sign in required';
+  $('#summary').textContent='Sign in to view the wine catalogue.';
+  for (const id of ['#fresh','#offline','#fynd-note','#note','#empty']) $(id).hidden=true;
+  const help=$('#startup-help');
+  help.hidden=false;
+  help.firstChild.textContent='Your session has ended. To see the catalogue, ';
+}
+
+function showStatus(problem = '') {
+  const note = $('#offline');
+  note.hidden = !problem;
+  note.textContent = problem ? `${problem}: showing saved data, stock checked ${checkLabel(S.meta.stock_checked_at,clock.now)}. ` : '';
+  if (!problem) return;
+  const reload = document.createElement('a'); // a real page load, so an expired session gets its sign-in page
+  reload.href = './';
+  reload.textContent = 'Reload';
+  note.append(reload, ' to retry or sign in.');
+}
+
+// Put a snapshot on screen. Everything derived from the previous one goes with it.
+function show(snap, rows) {
+  const first = !S.snap;
+  keepPlace(() => {
+    for (const s of snap.stores) s.hay = norm(`${s.name} ${s.address || ''} ${s.town} ${s.id}`);
+    snap.stores.sort((a, b) => a.town.localeCompare(b.town, 'sv') || a.name.localeCompare(b.name, 'sv'));
+    Object.assign(S, { snap, wines: snap.wines, stores: snap.stores, meta: snap.meta, items: [], shelfItems: new Map(),
+      orders: {}, loaded: false, detailItem: null, fyndReady: false, fyndPending: null, fyndRank: [],
+      fyndEvidence: new Map(), fyndBase:new Map(), fyndLeads:new Map(), catalogReady: true });
+    activate(snap);
+    if (!snap.saved) { authLocked=false; store.set('authLocked',false); }
     applyReports();
-    S.catalogReady = true;
-    S.stores.sort((a, b) => a.town.localeCompare(b.town, 'sv') || a.name.localeCompare(b.name, 'sv'));
-    const m = S.meta;
-    if (status.saved) {
-      const note = $('#offline');
-      note.hidden = false;
-      note.textContent = `Couldn't reach the site (offline or signed out): showing saved data from ${m.stock_checked_at}.`;
-    }
+    if (!first && S.f.fynd) refreshFynd(rows); // no "Loading Fynd" gap in a list that is being read
+    showStatus(snap.saved ? 'Saved catalogue; checking for updates' : '');
+    const m = S.meta, id = S.storeId;
     $('#store-meta').textContent = `${nf.format(m.wines)} wines, ${nf.format(m.rated)} with a confirmed Vivino rating. `
-      + `Stock checked ${m.stock_checked_at}; ratings checked ${m.ratings_checked?.join(' to ') ?? '–'}.`;
+      + `Stock checked ${checkLabel(m.stock_checked_at, clock.now)}; ratings checked ${m.ratings_checked?.join(' to ') ?? '–'}.`;
     syncControls();
-    const last = store.get('store');
-    if (last && (S.stores.some(s => s.id === last) || (last === MINE && S.favs.size) || (last === ORDERS && m.orders))) {
-      await pickStore(last);
-    } else {
-      if (S.f.fynd) { buildOptions(); apply(); }
-      else { $('#summary').textContent = 'Pick a store to see its wines.'; $('#store-btn').click(); }
+    if (id && (S.stores.some(s => s.id === id) || (id === MINE && S.favs.size) || (id === ORDERS && m.orders))) {
+      if (ready(snap)) renderStore({ keepScroll: !first });
+      else void pickStore(id);
+      return;
     }
-    help.hidden = true;
-  } catch (err) {
+    S.storeId = null;
+    S.showStockNote = false;
+    $('#store-name').textContent = 'Pick a store';
+    $('#note').hidden = true;
+    $('#fresh').textContent = '';
+    if (S.f.fynd) { buildOptions(); apply({ keepScroll: !first }); }
+    else {
+      list.setItems([]);
+      $('#summary').textContent = 'Pick a store to see its wines.';
+      if (first) $('#store-btn').click();
+    }
+    void persist(snap);
+  });
+  $('#startup-help').hidden = true;
+}
+
+function showFirst(snap) {
+  try { show(snap); } catch (err) {
+    S.snap = null;
     S.catalogReady = false;
-    $('#summary').textContent = 'Could not load the wine catalogue.';
-    help.hidden = false;
-    // Keep the reload link usable even if app initialization itself failed.
-    help.firstChild.textContent = 'The app could not start. If you are connected, ';
-    console.warn('Wine catalogue startup failed', err);
+    throw err;
   }
 }
+
+// Swap in the waiting snapshot, unless a dialog is open (closing it tries again) or it lacks a store chosen meanwhile.
+async function swapWhenClear() {
+  const next = S.next;
+  if (!next || document.querySelector('dialog[open]')) return;
+  let ok;
+  try { ok=await complete(next.snap,needed); } catch(err) {
+    if (err.code==='auth') { lockView(); return; }
+    throw err;
+  }
+  if (S.next !== next) return;
+  if (!ok) {
+    S.next = null;
+    nextCheck = Date.now() + RETRY_MS;
+    checked(false, INCOMPLETE);
+    return;
+  }
+  if (document.querySelector('dialog[open]')) return;
+  S.next = null;
+  show(next.snap, next.rows);
+}
+
+// A check ended without a swap: say whether what's on screen is what the site has now.
+function checked(current, problem = '') {
+  const changed = S.snap.saved === current;
+  S.snap.saved = !current;
+  keepPlace(() => {
+    showStatus(problem);
+    if (S.storeId && (changed || !S.loaded || partialMine(S.snap)) && (ready(S.snap)||partialMine(S.snap))) renderStore({keepScroll:true});
+  });
+}
+
+async function check() {
+  const shown = S.snap;
+  let next, rows, error, ok = false;
+  try {
+    next = await fetchCore(shown);
+    ok = await complete(next, needed);
+    if (ok && shown && next !== shown && S.f.fynd) {
+      rows = await fyndRows(next);
+      ok = await complete(next, needed); // another store may have been picked meanwhile
+    }
+  } catch (err) {
+    if (err.code==='auth') { nextCheck=Date.now()+RETRY_MS; lockView(); return; }
+    error = err;
+  }
+  nextCheck = Date.now() + (ok ? CHECK_MS : RETRY_MS);
+  if (!shown) {
+    if (!next) throw error;
+    showFirst(next); // nothing better to show: even without its store. Saved only once that has loaded.
+  } else if (next === shown && ok) checked(true);
+  else if (ok) {
+    S.next = { snap: next, rows };
+    await swapWhenClear();
+  } else checked(false, next ? INCOMPLETE : UNREACHABLE);
+}
+
+// One check at a time; it follows the store choice, so callers can share it. Never rejects because of the network.
+function refresh(force = false) {
+  if (refreshing) return refreshing;
+  if (S.next) return swapWhenClear();
+  if (!force && Date.now() < nextCheck) return Promise.resolve();
+  refreshing = check()
+    .catch(err => console.warn('Wine catalogue refresh failed', err))
+    .finally(() => { refreshing = null; });
+  return refreshing;
+}
+
+function recheck(resumed) {
+  if (!booted || document.visibilityState === 'hidden') return;
+  void refresh(resumed && (!S.snap || S.snap.saved)); // unconfirmed data is checked on every return to the app
+}
+
+async function start() {
+  const help = $('#startup-help');
+  S.storeId = store.get('store');
+  const open = async options => {
+    const saved = await openSaved(needed, options);
+    if (!saved) return;
+    try { showFirst(saved); } catch (err) { console.warn('Saved wine catalogue could not be shown', err); }
+  };
+  if (!authLocked) await open();
+  if (S.snap) void refresh(true);
+  else {
+    await refresh(true);
+    if (!S.snap && !authLocked) {
+      await open({ cacheTimeoutMs: 10_000 }); // no network either: give slow storage a real chance
+      if (S.snap) showStatus(UNREACHABLE);
+    }
+  }
+  booted = true;
+  if (S.snap) return;
+  if (authLocked) { lockView(); return; }
+  $('#summary').textContent = 'Could not load the wine catalogue.';
+  help.hidden = false;
+  // Keep the reload link usable even if app initialization itself failed.
+  help.firstChild.textContent = 'The app could not start. If you are connected, ';
+}
+
+// How far the shown stores' checks can be trusted at a given time; it changes when a check gets too old.
+const checkStates = now => S.stores.filter(s => (S.storeId === MINE ? S.favs.has(s.id) : s.id === S.storeId))
+  .map(s => storeCheck(s, now).state).join();
 
 function refreshClock() {
   if (document.visibilityState === 'hidden') return;
@@ -832,14 +1171,19 @@ function refreshClock() {
   clock = marketClock();
   today = clock.today;
   if ((!S.storeId && !S.f.fynd) || !S.wines.length) return;
-  if (prev.today !== today && S.storeId) { void pickStore(S.storeId); return; }
+  if (S.storeId && (prev.today !== today || checkStates(prev.now) !== checkStates(clock.now))) {
+    if (S.loaded) keepPlace(() => renderStore({ keepScroll: true }));
+    else void pickStore(S.storeId);
+    return;
+  }
   // A signed timestamp can cross its launch time while the app stays open.
   if (prev.today !== today || S.wines.some(w => w.launchAt && launchPhase(w, prev) !== launchPhase(w, clock))) {
     apply({ keepScroll: true });
   }
 }
-document.addEventListener('visibilitychange', refreshClock);
-setInterval(refreshClock, 30_000);
+document.addEventListener('visibilitychange', () => { refreshClock(); recheck(true); });
+addEventListener('online', () => recheck(true));
+setInterval(() => { refreshClock(); recheck(false); }, 30_000);
 
 start();
 

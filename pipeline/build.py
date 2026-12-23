@@ -5,8 +5,8 @@ order-only range), state/matches.csv + state/overrides.csv (what each wine is on
 (ratings by Vivino id).
 
 Outputs (gitignored, they hold Vivino ratings):
-- wines.json: one compact row per wine; repeated strings as lookup tables; the adjusted rating precomputed
-  (docs/plan.md, Ranking). A rating only for an override, an accept whose group meets the precision bar
+- wines.json: one compact row per wine; repeated strings as lookup tables; the adjusted rating and value precomputed
+  (peers.py). A rating only for an override, an accept whose group meets the precision bar
   (report.py), or a match checked right by hand (band "checked" when the matcher only had it in review); any
   other accept goes out as band "unchecked", with no rating. A match reported wrong and not fixed yet is band
   "reported", with no rating.
@@ -14,7 +14,7 @@ Outputs (gitignored, they hold Vivino ratings):
   store (tens of kB), not all of them. Stock null = in the store's assortment but no stock row yet (upcoming
   launches, order-only wines not delivered). avail/orders.json: every wine in the order-only range, the
   store picker's "Order only" (no stock or shelf: ordered to any store).
-- stores.json: id, name, town, address, position, wine count, and the date its list was checked; "stale" when
+- stores.json: id, name, town, address, position, wine count, and when its list was checked (ISO 8601, UTC); "stale" when
   the last fetch didn't add up and the store kept its previous list, "partial" when there was no previous list
   and today's is known to be incomplete.
 - meta.json: schema and generation shared by all files, build time, counts, stock/rating dates, and where "Wrong match?" files its
@@ -28,48 +28,37 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Sequence
 
 from . import orders, state
 from .assortment import OUT
 from .net import DATA, load_json
+from .peers import PRIOR_MEAN, RATED_BANDS, PeerModel, edge, is_rated, shrink
 from .report import group_of, groups
 
 SCHEMA = 2
-PRIOR_MEAN = 3.9  # C: in-store median rating
-PRIOR_WEIGHT = 100  # m: ratings worth of pull toward C
-RATED_BANDS = ("accept", "override", "checked")
 
 
-def adjusted(avg: float, count: int) -> float:
-    """(n·r + m·C) / (n + m): a 4.5 from 12 ratings doesn't outrank a 4.3 from 20,000."""
-    return round((count * avg + PRIOR_WEIGHT * PRIOR_MEAN) / (count + PRIOR_WEIGHT), 3)
+def adjusted(avg: float, count: int, prior: float = PRIOR_MEAN) -> float:
+    """(n·r + m·C) / (n + m): a 4.5 from 12 ratings doesn't outrank a 4.3 from 20,000. C is the rating expected from
+    the wine's peers (peers.py); the constant is only for when nothing is known about them."""
+    return round(shrink(avg, count, prior), 3)
 
 
-VALUE_BAND = 0.15  # peers: same type, price per 75 cl within ±15 %
-VALUE_MIN_PEERS = 5
-
-
-def values(wines: list[dict]) -> None:
-    """Value (docs/plan.md, Ranking): the adjusted rating minus the median adjusted rating of rated wines of the same
-    type within ±15 % of its price per 75 cl. Set as "val" on rated wines with at least VALUE_MIN_PEERS peers."""
-    def p75(w: dict) -> float | None:
-        return w["price"] * 750 / w["vol"] if w.get("price") and w.get("vol") else None
-
-    rated = [(w, p75(w)) for w in wines if w.get("adj") is not None and p75(w)]
-    by_type: dict = {}
-    for w, p in rated:
-        by_type.setdefault(w["ty"], []).append((p, w["adj"]))
-    for group in by_type.values():
-        group.sort()
-    for w, p in rated:
-        group = by_type[w["ty"]]
-        lo, hi = p * (1 - VALUE_BAND), p * (1 + VALUE_BAND)
-        peers = sorted(a for q, a in group if lo <= q <= hi)
-        if len(peers) - 1 < VALUE_MIN_PEERS:  # the wine itself is among them
+def values(wines: list[dict], packaging: Sequence[str] = ()) -> None:
+    """Set "adj" on every rated wine, and "val" (adjusted rating minus the rating expected from its peers) on those with
+    enough comparable peers. A wine rated at or below its peers never gets a positive value. `packaging` is the lookup
+    table behind the rows' "pk"."""
+    model = PeerModel(wines, packaging)
+    for i, w in enumerate(wines):
+        w.pop("val", None)
+        if not is_rated(w):
+            w["adj"] = None
             continue
-        n = len(peers)
-        median = peers[n // 2] if n % 2 else (peers[n // 2 - 1] + peers[n // 2]) / 2
-        w["val"] = round(w["adj"] - median, 3)
+        expected = model.expected(i)
+        w["adj"] = adjusted(w["rat"], w["cnt"], expected.rating)
+        if expected.comparable:
+            w["val"] = round(edge(w["rat"], w["cnt"], expected.rating), 3) or 0.0  # never -0.0
 
 
 # A wine row leaves out fields at these values (most of the order-only range has no match, rating or photo yet);
@@ -161,7 +150,7 @@ def build() -> dict:
             "org": 1 if p.get("isOrganic") else 0, "new": launch[:10] or None,
             "launch_at": launch_at(launch),
             "viv": int(vid) if vid else None, "band": band,
-            "rat": avg, "cnt": count, "adj": adjusted(avg, count) if avg and count else None,
+            "rat": avg, "cnt": count, "adj": None,  # values() below: it takes every wine to know what to expect of one
             "rchk": rating.get("checked_at") if rating else None, "ns": p.get("ns"),
             "img": 1 if (DATA / "app" / "img" / f"{pid}.webp").exists() else 0,  # a copy on the site (photos.py)
         })
@@ -175,10 +164,10 @@ def build() -> dict:
                "town": (s.get("city") or "").title(), "address": s.get("address"),
                "lat": (s.get("position") or {}).get("latitude"), "lng": (s.get("position") or {}).get("longitude"),
                "wines": len(avail.get(str(s["siteId"]), [])),
-               "chk": _day(lists.get(str(s["siteId"]), {}).get("checked_at")),
+               "chk": _utc(lists.get(str(s["siteId"]), {}).get("checked_at")),
                **_flags(lists.get(str(s["siteId"]), {}).get("status"))}
               for s in src["store_info"] if s.get("isActive", True)]
-    values(wines)
+    values(wines, looks["packaging"].values)
     rated = [w for w in wines if w["rat"]]
     checked = sorted(w["rchk"] for w in wines if w["rchk"])
     bands = collections.Counter(w["band"] for w in wines)
@@ -187,9 +176,9 @@ def build() -> dict:
             "wines": len(wines), "rated": len(rated), "bands": dict(bands), "stores": len(stores),
             "stores_with_wines": sum(1 for s in stores if s["wines"]),
             "stores_stale": sum(1 for s in stores if s.get("stale") or s.get("partial")),
-            "stock_checked_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(src["fetched_at"])),
+            "stock_checked_at": _utc(src["fetched_at"]),
             "orders": {"wines": len(avail["orders"]), "in_no_store": sum(1 for w in wines if not w["ns"]),
-                       "checked_at": _day(load_json(orders.OUT)["fetched_at"])} if order_range else None,
+                       "checked_at": _utc(load_json(orders.OUT)["fetched_at"])} if order_range else None,
             "ratings_checked": [checked[0], checked[-1]] if checked else None,
             "matcher_version": next(iter(matches.values()), {}).get("matcher_version"),
             "issues": issues_url(),
@@ -225,5 +214,6 @@ def _flags(status: str | None) -> dict:
     return {"stale": True} if status == "stale" else {"partial": True} if status == "incomplete" else {}
 
 
-def _day(ts: float | None) -> str | None:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else None
+def _utc(ts: float | None) -> str | None:
+    """An unambiguous check time: the app only trusts stock whose time carries a zone."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)) if ts else None
