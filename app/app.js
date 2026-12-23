@@ -1,7 +1,7 @@
 // Wine by Store: pick a Systembolaget store, filter and sort its wines by Vivino rating.
 // A rating shows only for an accepted or hand-set match; anything else is "no rating", never a guess.
 
-import { loadAll, loadStore, loadSidecar, norm, status } from './data.js';
+import { openSaved, fetchCore, complete, loadStore, loadSidecar, activate, persist, norm } from './data.js';
 import { VList } from './vlist.js';
 import { assessCatalogue, inFyndScope, launchPhase, marketClock, readSidecar } from './fynd.js';
 import { alternatives, tasteFit, wineKey } from './buy.js';
@@ -52,6 +52,9 @@ S.shelfItems = new Map();
 S.fyndReady = false;
 S.fyndPending = null;
 S.catalogReady = false;
+S.snap = null; // the snapshot on screen: S.wines, S.stores, S.meta and all stock belong to it
+S.next = null; // a complete newer one, waiting for an open dialog to close
+S.loaded = false; // the chosen store's wines are on screen
 const tasteExamples = () => S.wines.flatMap(w => S.taste[wineKey(w)] ? [{w, vote:S.taste[wineKey(w)]}] : []);
 const yearNow = () => Number(today.slice(0,4));
 const saveFavs = () => store.set('favs', [...S.favs]);
@@ -107,7 +110,7 @@ const compact = n => (n < 1000 ? String(n) : n < 10000 ? `${(n / 1000).toFixed(1
 const volume = ml => (ml >= 1000 ? `${nf1.format(ml / 1000)} l` : `${nf.format(ml)} ml`);
 const date = d => (d ? dateFmt.format(new Date(`${d}T12:00:00`)) : '');
 const tier = r => (r == null ? 'r0' : r >= 4.2 ? 'r5' : r >= 4.0 ? 'r4' : r >= 3.8 ? 'r3' : r >= 3.5 ? 'r2' : 'r1');
-const uncertainStore = s => !!(s?.stale || s?.partial || status.saved ||
+const uncertainStore = s => !!(s?.stale || s?.partial || S.snap?.saved ||
   (s?.chk && s.chk.slice(0, 10) < daysAgo(1)));
 const storeName = id => (id === MINE ? 'Any of my stores' : id === ORDERS ? 'Order only'
   : S.stores.find(s => s.id === id)?.name ?? id);
@@ -220,17 +223,25 @@ function rankFynd() {
   });
 }
 
+// A sidecar is tied to the snapshot that initiated the request.
+async function fyndRows(snap) {
+  try {
+    const d = await loadSidecar(snap, 'fynd', snap.saved ? {requestTimeoutMs:1000} : {});
+    return readSidecar(d, snap.wines, {generation:snap.generation, year:yearNow()});
+  } catch { return null; }
+}
+
 function ensureFynd() {
-  if (!S.catalogReady || S.fyndReady || S.fyndPending) return;
-  S.fyndPending = (async () => {
-    let saved = null;
-    try {
-      saved = readSidecar(await loadSidecar('fynd'), S.wines, { generation:S.meta.generation, year:yearNow() });
-    } catch { /* older or offline build: compute locally only when Fynd is opened */ }
-    if (!S.fyndReady) refreshFynd(saved);
+  const snap = S.snap;
+  if (!S.catalogReady || S.fyndReady || S.fyndPending === snap) return;
+  S.fyndPending = snap;
+  (async () => {
+    const rows = await fyndRows(snap);
+    if (S.snap === snap && !S.fyndReady) refreshFynd(rows);
   })().catch(() => {
-    if (S.f.fynd) $('#summary').textContent = 'Could not load Fynd.';
+    if (S.snap === snap && S.f.fynd) $('#summary').textContent = 'Could not load Fynd.';
   }).finally(() => {
+    if (S.snap !== snap) return;
     S.fyndPending = null;
     if (S.f.fynd && S.fyndReady) apply({keepScroll:true});
   });
@@ -261,6 +272,7 @@ function* fyndItems(filters, toks) {
 
 function apply({ keepScroll = false } = {}) {
   const f = S.f;
+  if (!S.catalogReady) { syncControls(); return; } // the filters apply once there is something to filter
   if (f.fynd && !S.fyndReady) {
     list.setItems([]);
     $('#summary').textContent = 'Loading Fynd…';
@@ -474,7 +486,10 @@ function openDialog(dlg) {
   history.pushState({ dlg: dlg.id }, '');
 }
 for (const dlg of document.querySelectorAll('dialog')) {
-  dlg.addEventListener('close', () => { if (history.state?.dlg === dlg.id) history.back(); });
+  dlg.addEventListener('close', () => {
+    if (history.state?.dlg === dlg.id) history.back();
+    void swapWhenClear(); // an update may have waited for this
+  });
   dlg.addEventListener('click', e => { if (e.target === dlg || e.target.closest('.close')) dlg.close(); });
 }
 addEventListener('popstate', () => { for (const d of document.querySelectorAll('dialog[open]')) d.close(); });
@@ -553,32 +568,34 @@ function renderStores() {
 
 // Store compare: favourites and the nearest stores (GPS, asked only now), ranked by wines matching the filters.
 async function compareStores() {
-  const box = $('#store-list');
+  const box = $('#store-list'), snap = S.snap; // one snapshot throughout, even if an update arrives meanwhile
+  if (!snap) return;
   box.innerHTML = '<p class="empty">Comparing…</p>';
   const pos = await new Promise(res => {
     if (!navigator.geolocation) return res(null);
     navigator.geolocation.getCurrentPosition(p => res(p.coords), () => res(null), { maximumAge: 600000, timeout: 10000 });
   });
   const dist = s => (pos && s.lat != null ? km(pos.latitude, pos.longitude, s.lat, s.lng) : null);
-  const cands = new Set(S.stores.filter(s => S.favs.has(s.id)));
-  if (pos) for (const s of S.stores.filter(s => s.lat != null).sort((a, b) => dist(a) - dist(b)).slice(0, 10)) cands.add(s);
+  const cands = new Set(snap.stores.filter(s => S.favs.has(s.id)));
+  if (pos) for (const s of snap.stores.filter(s => s.lat != null).sort((a, b) => dist(a) - dist(b)).slice(0, 10)) cands.add(s);
   if (!cands.size) {
     box.innerHTML = '<p class="empty">Allow location, or pin stores with ☆, to compare.</p>';
     return;
   }
   const toks = norm(S.f.q).split(/\s+/).filter(Boolean);
   const rows = await Promise.all([...cands].map(async s => {
-    const availability = await availOf(s.id).catch(() => null);
-    const uncertain = availability?.saved || uncertainStore(s);
+    const availability = await availOf(s.id, snap).catch(() => null);
+    const uncertain = uncertainStore(s);
     let n = null;
     if (availability) {
       n = 0;
-      for (const [i, [stock, shelf]] of availability.map) {
-        if (passes({ w: S.wines[i], stock, shelf, uncertain }, S.f, toks)) n++;
+      for (const [i, [stock, shelf]] of availability) {
+        if (passes({ w: snap.wines[i], stock, shelf, uncertain }, S.f, toks)) n++;
       }
     }
     return { s, n, uncertain, d: dist(s) };
   }));
+  if (S.snap !== snap || !$('#store-dlg').open) return;
   rows.sort((a, b) => Number(a.n == null) - Number(b.n == null) || Number(!!a.uncertain) - Number(!!b.uncertain)
     || (b.n ?? -1) - (a.n ?? -1) || (a.d ?? 1e9) - (b.d ?? 1e9));
   box.innerHTML = '<h3 class="sl-head">Wines matching your filters</h3>' + rows.map(({ s, n, d, uncertain }) => `<div class="store-row">
@@ -624,7 +641,11 @@ $('#store-list').addEventListener('click', e => {
   const f = e.target.closest('.fav');
   if (f) {
     const id = f.dataset.fav;
-    if (S.favs.has(id)) S.favs.delete(id); else S.favs.add(id);
+    if (S.favs.has(id)) S.favs.delete(id);
+    else {
+      S.favs.add(id);
+      availOf(id).catch(() => {}); // saved now, so "Any of my stores" still opens offline
+    }
     saveFavs();
     renderStores();
     return;
@@ -635,38 +656,53 @@ $('#store-list').addEventListener('click', e => {
   pickStore(b.dataset.id);
 });
 
-// A store's wines, loaded once per session: wine index -> [stock, shelf] (stock null = not stocked yet).
-const avail = new Map();
-function availOf(sid) {
-  if (!avail.has(sid)) {
-    avail.set(sid, loadStore(sid)
-      .then(({ rows, saved }) => ({ saved, map: new Map(rows.map(([i, stock, shelf]) => [i, [stock, shelf]])) }))
-      .catch(err => { avail.delete(sid); throw err; }));
-  }
-  return avail.get(sid);
+// The stores whose stock a snapshot must have before the chosen view is complete. Always worked out afresh, so the
+// latest choice counts.
+function needed(snap) {
+  const known = id => snap.stores.some(s => s.id === id);
+  if (S.storeId === MINE) return [...S.favs].filter(known);
+  if (S.storeId === ORDERS) return snap.meta.orders ? [ORDERS] : [];
+  return known(S.storeId) ? [S.storeId] : [];
+}
+const ready = snap => needed(snap).every(id => snap.stock.has(id));
+
+// A store's wines, loaded once per snapshot: wine index -> [stock, shelf] (stock null = not stocked yet).
+function availOf(sid, snap = S.snap) {
+  return loadStore(snap, sid).catch(err => {
+    if (err.code === 'generation' && snap === S.snap) void refresh(true); // the site has a newer snapshot
+    throw err;
+  });
 }
 
-// "Any of my stores": every wine carried by a pinned store; stock is the total over those stores.
-async function mineItems() {
-  const ids = [...S.favs].filter(id => S.stores.some(s => s.id === id));
-  const maps = await Promise.all(ids.map(availOf));
+// The chosen store's rows, from stock already loaded.
+function storeItems() {
+  const { stock: loaded } = S.snap, id = S.storeId;
+  if (id !== MINE) {
+    const uncertain = uncertainStore(S.stores.find(s => s.id === id));
+    return [...(loaded.get(id) ?? [])].map(([i, [stock, shelf]]) =>
+      ({ w: S.wines[i], stock, shelf, order: id === ORDERS, uncertain }));
+  }
+  // "Any of my stores": every wine carried by a pinned store; stock is the total over those stores.
   const by = new Map();
-  maps.forEach(({ map, saved }, k) => {
-    for (const [i, [stock, shelf]] of map) {
+  for (const sid of needed(S.snap)) {
+    const uncertain = uncertainStore(S.stores.find(s => s.id === sid));
+    for (const [i, [stock, shelf]] of loaded.get(sid) ?? []) {
       let it = by.get(i);
       if (!it) by.set(i, (it = { w: S.wines[i], stock: null, shelf: null, multi: [] }));
-      it.multi.push({ id: ids[k], stock, shelf });
-      it.uncertain ||= saved || uncertainStore(S.stores.find(s => s.id === ids[k]));
+      it.multi.push({ id: sid, stock, shelf });
+      it.uncertain ||= uncertain;
       if (stock != null) it.stock = (it.stock ?? 0) + Math.max(0, stock);
     }
-  });
+  }
   return [...by.values()];
 }
 
 async function pickStore(id) {
+  const snap = S.snap;
   S.storeId = id;
+  if (ready(snap)) { renderStore(); return; }
+  S.loaded = false;
   S.showStockNote = false;
-  store.set('store', id);
   $('#store-name').textContent = storeName(id);
   $('#summary').textContent = 'Loading…';
   $('#note').hidden = true;
@@ -676,23 +712,27 @@ async function pickStore(id) {
   S.shelfItems = new Map();
   S.orders = {};
   list.setItems([]);
-  let items;
-  const st = S.stores.find(s => s.id === id);
+  // Another store or snapshot took over, or this one is already on screen.
+  const settled = () => S.storeId !== id || S.snap !== snap || S.loaded;
   try {
-    if (id === MINE) items = await mineItems();
-    else {
-      const { map, saved } = await availOf(id);
-      items = [...map].map(([i, [stock, shelf]]) => ({ w: S.wines[i], stock, shelf, order: id === ORDERS,
-        uncertain: saved || uncertainStore(st) }));
-    }
+    await Promise.all(needed(snap).map(sid => availOf(sid, snap)));
   } catch (err) {
-    if (S.storeId === id) {
-      if (S.f.fynd && S.fyndScope !== 'shelf') apply();
-      else $('#summary').textContent = "Couldn't load this store. Pick it again to retry.";
-    }
+    // The site has moved on: only a complete newer snapshot can show this store.
+    if (err.code === 'generation' && !settled()) await refresh(true);
+    if (settled() || S.next) return;
+    if (S.f.fynd && S.fyndScope !== 'shelf') apply();
+    else $('#summary').textContent = "Couldn't load this store. Pick it again to retry.";
     return;
   }
-  if (S.storeId !== id) return; // another store was picked meanwhile
+  if (!settled()) renderStore();
+}
+
+// Show the chosen store from loaded stock, in one step.
+function renderStore({ keepScroll = false } = {}) {
+  const id = S.storeId, st = S.stores.find(s => s.id === id), items = storeItems();
+  S.loaded = true;
+  store.set('store', id); // remembered once it has loaded, so an offline reopen gets a store it can show
+  $('#store-name').textContent = storeName(id);
   S.items = items;
   S.shelfItems = new Map(items.map(item => [item.w.i,item]));
   S.orders = {};
@@ -708,7 +748,8 @@ async function pickStore(id) {
     : id === ORDERS && S.meta.orders?.checked_at ? `Range ${shortDate(S.meta.orders.checked_at)}` : '';
   $('button[data-key=stock]').textContent = old || mixed ? 'Last seen in stock' : 'In stock';
   buildOptions();
-  apply();
+  apply({ keepScroll });
+  void persist(S.snap); // the view is complete: from now on this is what opens offline
 }
 
 // ---------- detail
@@ -818,10 +859,10 @@ async function fillYours(it) {
   el.hidden = false;
   el.innerHTML = '<h3>Your stores</h3><p class="meta">Loading…</p>';
   const maps = await Promise.all(ids.map(id => availOf(id).catch(() => null)));
-  if (!el.isConnected || el.dataset.w !== String(it.w.i)) return; // another wine opened meanwhile
+  if (!el.isConnected || S.detailItem !== it || !$('#detail-dlg').open || el.dataset.w !== String(it.w.i)) return; // another wine opened meanwhile
   el.innerHTML = '<h3>Your stores</h3>' + ids.map((id, k) => {
-    const v = maps[k]?.map.get(it.w.i);
-    const uncertain = maps[k]?.saved || uncertainStore(S.stores.find(s => s.id === id));
+    const v = maps[k]?.get(it.w.i);
+    const uncertain = uncertainStore(S.stores.find(s => s.id === id));
     const one = v ? { w: it.w, stock: v[0], shelf: v[1], uncertain } : null;
     const text = !maps[k] ? 'Couldn’t load' : !one ? uncertain ? 'Stock unconfirmed' : 'Not carried' : stockText(one) + (one.shelf && !uncertain ? ` · Shelf ${one.shelf}` : '');
     return `<div class="ys"><span>${esc(storeName(id))}</span><span class="v ${one ? stockClass(one) : ''}">${esc(text)}</span></div>`;
@@ -830,39 +871,174 @@ async function fillYours(it) {
 
 // ---------- start
 
-async function start() {
-  const help = $('#startup-help');
-  try {
-    Object.assign(S, await loadAll());
-    for (const s of S.stores) s.hay = norm(`${s.name} ${s.address || ''} ${s.town} ${s.id}`);
+// The saved snapshot opens at once; the site is checked in the background. A newer snapshot replaces the one on screen
+// only when its catalogue and the chosen store's stock have both arrived, in one synchronous step.
+
+const CHECK_MS = 30 * 60_000; // how long a successful check lasts
+const RETRY_MS = 5 * 60_000; // after a failed or incomplete one
+const UNREACHABLE = "Couldn't reach the site (offline or signed out)";
+const INCOMPLETE = "The latest update couldn't be loaded completely";
+let refreshing = null, nextCheck = 0, booted = false;
+
+// Run a re-render, then put the first visible wine (or the next one that is still listed) back where it was.
+function keepPlace(render) {
+  const listTop = () => $('#list').getBoundingClientRect().top;
+  const top = listTop();
+  const from = Math.floor((Math.max(0, $('.top').getBoundingClientRect().bottom) - top) / ROW_H);
+  const before = scrollY > 0 && from >= 0
+    ? list.items.slice(from, from + 20).map((it, k) => ({ id: it.w.id, y: top + (from + k) * ROW_H })) : [];
+  render();
+  if (!before.length) return;
+  const at = new Map(list.items.map((it, i) => [it.w.id, i]));
+  const anchor = before.find(b => at.has(b.id));
+  if (anchor) scrollBy(0, listTop() + at.get(anchor.id) * ROW_H - anchor.y);
+}
+
+function showStatus(problem = '') {
+  const note = $('#offline');
+  note.hidden = !problem;
+  note.textContent = problem ? `${problem}: showing saved data from ${S.meta.stock_checked_at}. ` : '';
+  if (!problem) return;
+  const reload = document.createElement('a'); // a real page load, so an expired session gets its sign-in page
+  reload.href = './';
+  reload.textContent = 'Reload';
+  note.append(reload, ' to retry or sign in.');
+}
+
+// Put a snapshot on screen. Everything derived from the previous one goes with it.
+function show(snap, rows) {
+  const first = !S.snap;
+  keepPlace(() => {
+    for (const s of snap.stores) s.hay = norm(`${s.name} ${s.address || ''} ${s.town} ${s.id}`);
+    snap.stores.sort((a, b) => a.town.localeCompare(b.town, 'sv') || a.name.localeCompare(b.name, 'sv'));
+    Object.assign(S, { snap, wines: snap.wines, stores: snap.stores, meta: snap.meta, items: [], shelfItems: new Map(),
+      orders: {}, loaded: false, detailItem: null, fyndReady: false, fyndPending: null, fyndRank: [],
+      fyndEvidence: new Map(), fyndBase:new Map(), fyndLeads:new Map(), catalogReady: true });
+    activate(snap);
     applyReports();
-    S.catalogReady = true;
-    S.stores.sort((a, b) => a.town.localeCompare(b.town, 'sv') || a.name.localeCompare(b.name, 'sv'));
-    const m = S.meta;
-    if (status.saved) {
-      const note = $('#offline');
-      note.hidden = false;
-      note.textContent = `Couldn't reach the site (offline or signed out): showing saved data from ${m.stock_checked_at}.`;
-    }
+    if (!first && S.f.fynd) refreshFynd(rows); // no "Loading Fynd" gap in a list that is being read
+    showStatus(snap.saved ? 'Saved catalogue; checking for updates' : '');
+    const m = S.meta, id = S.storeId;
     $('#store-meta').textContent = `${nf.format(m.wines)} wines, ${nf.format(m.rated)} with a confirmed Vivino rating. `
       + `Stock checked ${m.stock_checked_at}; ratings checked ${m.ratings_checked?.join(' to ') ?? '–'}.`;
     syncControls();
-    const last = store.get('store');
-    if (last && (S.stores.some(s => s.id === last) || (last === MINE && S.favs.size) || (last === ORDERS && m.orders))) {
-      await pickStore(last);
-    } else {
-      if (S.f.fynd) { buildOptions(); apply(); }
-      else { $('#summary').textContent = 'Pick a store to see its wines.'; $('#store-btn').click(); }
+    if (id && (S.stores.some(s => s.id === id) || (id === MINE && S.favs.size) || (id === ORDERS && m.orders))) {
+      if (ready(snap)) renderStore({ keepScroll: !first });
+      else void pickStore(id);
+      return;
     }
-    help.hidden = true;
-  } catch (err) {
+    S.storeId = null;
+    S.showStockNote = false;
+    $('#store-name').textContent = 'Pick a store';
+    $('#note').hidden = true;
+    $('#fresh').textContent = '';
+    if (S.f.fynd) { buildOptions(); apply({ keepScroll: !first }); }
+    else {
+      list.setItems([]);
+      $('#summary').textContent = 'Pick a store to see its wines.';
+      if (first) $('#store-btn').click();
+    }
+    void persist(snap);
+  });
+  $('#startup-help').hidden = true;
+}
+
+function showFirst(snap) {
+  try { show(snap); } catch (err) {
+    S.snap = null;
     S.catalogReady = false;
-    $('#summary').textContent = 'Could not load the wine catalogue.';
-    help.hidden = false;
-    // Keep the reload link usable even if app initialization itself failed.
-    help.firstChild.textContent = 'The app could not start. If you are connected, ';
-    console.warn('Wine catalogue startup failed', err);
+    throw err;
   }
+}
+
+// Swap in the waiting snapshot, unless a dialog is open (closing it tries again) or it lacks a store chosen meanwhile.
+async function swapWhenClear() {
+  const next = S.next;
+  if (!next || document.querySelector('dialog[open]')) return;
+  const ok = await complete(next.snap, needed);
+  if (S.next !== next) return;
+  if (!ok) {
+    S.next = null;
+    nextCheck = Date.now() + RETRY_MS;
+    checked(false, INCOMPLETE);
+    return;
+  }
+  if (document.querySelector('dialog[open]')) return;
+  S.next = null;
+  show(next.snap, next.rows);
+}
+
+// A check ended without a swap: say whether what's on screen is what the site has now.
+function checked(current, problem = '') {
+  const changed = S.snap.saved === current;
+  S.snap.saved = !current;
+  keepPlace(() => {
+    showStatus(problem);
+    if (S.storeId && (changed || !S.loaded) && ready(S.snap)) renderStore({ keepScroll: true });
+  });
+}
+
+async function check() {
+  const shown = S.snap;
+  let next, rows, error, ok = false;
+  try {
+    next = await fetchCore(shown);
+    ok = await complete(next, needed);
+    if (ok && shown && next !== shown && S.f.fynd) {
+      rows = await fyndRows(next);
+      ok = await complete(next, needed); // another store may have been picked meanwhile
+    }
+  } catch (err) { error = err; }
+  nextCheck = Date.now() + (ok ? CHECK_MS : RETRY_MS);
+  if (!shown) {
+    if (!next) throw error;
+    showFirst(next); // nothing better to show: even without its store. Saved only once that has loaded.
+  } else if (next === shown && ok) checked(true);
+  else if (ok) {
+    S.next = { snap: next, rows };
+    await swapWhenClear();
+  } else checked(false, next ? INCOMPLETE : UNREACHABLE);
+}
+
+// One check at a time; it follows the store choice, so callers can share it. Never rejects because of the network.
+function refresh(force = false) {
+  if (refreshing) return refreshing;
+  if (S.next) return swapWhenClear();
+  if (!force && Date.now() < nextCheck) return Promise.resolve();
+  refreshing = check()
+    .catch(err => console.warn('Wine catalogue refresh failed', err))
+    .finally(() => { refreshing = null; });
+  return refreshing;
+}
+
+function recheck(resumed) {
+  if (!booted || document.visibilityState === 'hidden') return;
+  void refresh(resumed && (!S.snap || S.snap.saved)); // unconfirmed data is checked on every return to the app
+}
+
+async function start() {
+  const help = $('#startup-help');
+  S.storeId = store.get('store');
+  const open = async options => {
+    const saved = await openSaved(needed, options);
+    if (!saved) return;
+    try { showFirst(saved); } catch (err) { console.warn('Saved wine catalogue could not be shown', err); }
+  };
+  await open();
+  if (S.snap) void refresh(true);
+  else {
+    await refresh(true);
+    if (!S.snap) {
+      await open({ cacheTimeoutMs: 10_000 }); // no network either: give slow storage a real chance
+      if (S.snap) showStatus(UNREACHABLE);
+    }
+  }
+  booted = true;
+  if (S.snap) return;
+  $('#summary').textContent = 'Could not load the wine catalogue.';
+  help.hidden = false;
+  // Keep the reload link usable even if app initialization itself failed.
+  help.firstChild.textContent = 'The app could not start. If you are connected, ';
 }
 
 function refreshClock() {
@@ -871,14 +1047,19 @@ function refreshClock() {
   clock = marketClock();
   today = clock.today;
   if ((!S.storeId && !S.f.fynd) || !S.wines.length) return;
-  if (prev.today !== today && S.storeId) { void pickStore(S.storeId); return; }
+  if (prev.today !== today && S.storeId) {
+    if (S.loaded) keepPlace(() => renderStore({ keepScroll: true }));
+    else void pickStore(S.storeId);
+    return;
+  }
   // A signed timestamp can cross its launch time while the app stays open.
   if (prev.today !== today || S.wines.some(w => w.launchAt && launchPhase(w, prev) !== launchPhase(w, clock))) {
     apply({ keepScroll: true });
   }
 }
-document.addEventListener('visibilitychange', refreshClock);
-setInterval(refreshClock, 30_000);
+document.addEventListener('visibilitychange', () => { refreshClock(); recheck(true); });
+addEventListener('online', () => recheck(true));
+setInterval(() => { refreshClock(); recheck(false); }, 30_000);
 
 start();
 
