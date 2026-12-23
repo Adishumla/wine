@@ -57,6 +57,7 @@ S.catalogReady = false;
 S.snap = null; // the snapshot on screen: S.wines, S.stores, S.meta and all stock belong to it
 S.next = null; // a complete newer one, waiting for an open dialog to close
 S.loaded = false; // the chosen store's wines are on screen
+let authLocked=store.get('authLocked')===true;
 const tasteExamples = () => S.wines.flatMap(w => S.taste[wineKey(w)] ? [{w, vote:S.taste[wineKey(w)]}] : []);
 const yearNow = () => Number(today.slice(0,4));
 const saveFavs = () => store.set('favs', [...S.favs]);
@@ -225,7 +226,7 @@ async function fyndRows(snap) {
   try {
     const d = await loadSidecar(snap, 'fynd', snap.saved ? {requestTimeoutMs:1000} : {});
     return readSidecar(d, snap.wines, {generation:snap.generation, year:yearNow()});
-  } catch { return null; }
+  } catch (err) { if(err.code==='auth') throw err; return null; }
 }
 
 function ensureFynd() {
@@ -235,7 +236,8 @@ function ensureFynd() {
   (async () => {
     const rows = await fyndRows(snap);
     if (S.snap === snap && !S.fyndReady) refreshFynd(rows);
-  })().catch(() => {
+  })().catch(err => {
+    if (err.code==='auth' && S.snap===snap) { lockView(); return; }
     if (S.snap === snap && S.f.fynd) $('#summary').textContent = 'Could not load Fynd.';
   }).finally(() => {
     if (S.snap !== snap) return;
@@ -627,6 +629,7 @@ $('#nearest-store').addEventListener('click', () => {
 });
 
 $('#store-btn').addEventListener('click', () => {
+  if (!S.catalogReady) return;
   $('#store-q').value = '';
   $('#store-locate-status').textContent = '';
   renderStores();
@@ -670,6 +673,7 @@ const ready = snap => needed(snap).every(id => snap.stock.has(id));
 // A store's wines, loaded once per snapshot: wine index -> [stock, shelf] (stock null = not stocked yet).
 function availOf(sid, snap = S.snap) {
   return loadStore(snap, sid).catch(err => {
+    if (err.code==='auth' && snap===S.snap) lockView();
     if (err.code === 'generation' && snap === S.snap) void refresh(true); // the site has a newer snapshot
     throw err;
   });
@@ -976,6 +980,31 @@ function keepPlace(render) {
   if (anchor) scrollBy(0, listTop() + at.get(anchor.id) * ROW_H - anchor.y);
 }
 
+// Explicit denial is different from offline: clear rendered data and require an authenticated request before
+// reopening a saved view. The nonsecret flag prevents an offline reload after a known sign-out.
+function lockView() {
+  authLocked=true;
+  store.set('authLocked',true);
+  activate(null);
+  Object.assign(S,{snap:null,next:null,loaded:false,catalogReady:false,wines:[],stores:[],meta:{},items:[],
+    shelfItems:new Map(),orders:{},fyndReady:false,fyndPending:null,fyndRank:[],fyndEvidence:new Map(),
+    fyndBase:new Map(),fyndLeads:new Map(),detailItem:null,nearby:null,showStockNote:false});
+  for (const dlg of document.querySelectorAll('dialog[open]')) dlg.close();
+  list.setItems([]);
+  // The virtual rows may be recycled but hidden; remove their previous text as well.
+  for (const row of list.pool) row.remove();
+  list.pool=[];
+  $('#detail').textContent='';
+  $('#store-list').textContent='';
+  $('#store-meta').textContent='';
+  $('#store-name').textContent='Sign in required';
+  $('#summary').textContent='Sign in to view the wine catalogue.';
+  for (const id of ['#fresh','#offline','#fynd-note','#note','#empty']) $(id).hidden=true;
+  const help=$('#startup-help');
+  help.hidden=false;
+  help.firstChild.textContent='Your session has ended. To see the catalogue, ';
+}
+
 function showStatus(problem = '') {
   const note = $('#offline');
   note.hidden = !problem;
@@ -997,6 +1026,7 @@ function show(snap, rows) {
       orders: {}, loaded: false, detailItem: null, fyndReady: false, fyndPending: null, fyndRank: [],
       fyndEvidence: new Map(), fyndBase:new Map(), fyndLeads:new Map(), catalogReady: true });
     activate(snap);
+    if (!snap.saved) { authLocked=false; store.set('authLocked',false); }
     applyReports();
     if (!first && S.f.fynd) refreshFynd(rows); // no "Loading Fynd" gap in a list that is being read
     showStatus(snap.saved ? 'Saved catalogue; checking for updates' : '');
@@ -1037,7 +1067,11 @@ function showFirst(snap) {
 async function swapWhenClear() {
   const next = S.next;
   if (!next || document.querySelector('dialog[open]')) return;
-  const ok = await complete(next.snap, needed);
+  let ok;
+  try { ok=await complete(next.snap,needed); } catch(err) {
+    if (err.code==='auth') { lockView(); return; }
+    throw err;
+  }
   if (S.next !== next) return;
   if (!ok) {
     S.next = null;
@@ -1070,7 +1104,10 @@ async function check() {
       rows = await fyndRows(next);
       ok = await complete(next, needed); // another store may have been picked meanwhile
     }
-  } catch (err) { error = err; }
+  } catch (err) {
+    if (err.code==='auth') { nextCheck=Date.now()+RETRY_MS; lockView(); return; }
+    error = err;
+  }
   nextCheck = Date.now() + (ok ? CHECK_MS : RETRY_MS);
   if (!shown) {
     if (!next) throw error;
@@ -1106,17 +1143,18 @@ async function start() {
     if (!saved) return;
     try { showFirst(saved); } catch (err) { console.warn('Saved wine catalogue could not be shown', err); }
   };
-  await open();
+  if (!authLocked) await open();
   if (S.snap) void refresh(true);
   else {
     await refresh(true);
-    if (!S.snap) {
+    if (!S.snap && !authLocked) {
       await open({ cacheTimeoutMs: 10_000 }); // no network either: give slow storage a real chance
       if (S.snap) showStatus(UNREACHABLE);
     }
   }
   booted = true;
   if (S.snap) return;
+  if (authLocked) { lockView(); return; }
   $('#summary').textContent = 'Could not load the wine catalogue.';
   help.hidden = false;
   // Keep the reload link usable even if app initialization itself failed.

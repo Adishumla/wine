@@ -16,6 +16,8 @@ globalThis.fetch = async (path, { signal } = {}) => {
   if (body === 'stall') return new Promise(() => {});
   if (body === 'stall-body') return { ok:true, redirected:false, status:200, json:() => new Promise(() => {}) };
   if (body === 'redirect') return { ok:true, redirected:true, status:200, json:async () => ({}) };
+  if (body === 'opaque') return {ok:false,type:'opaqueredirect',status:0};
+  if (body === 'denied') return new Response('',{status:403});
   if (!body) throw new Error('simulated offline');
   return Response.json(body);
 };
@@ -77,7 +79,8 @@ for (const failure of ['stall', 'stall-body', 'redirect', undefined, stock('genA
   network.set('data/avail/0113.json', failure);
   const next = await fetchCore(shown, quick);
   assert.equal(next.generation, 'genB');
-  assert.equal(await complete(next, need('0113'), quick), false);
+  if (failure==='redirect') await assert.rejects(complete(next,need('0113'),quick),{code:'auth'});
+  else assert.equal(await complete(next, need('0113'), quick), false);
   if (String(failure).startsWith('stall')) assert.equal(lastSignal.aborted, true);
   assert.equal(await persist(next), false); // never shown, so never saved
   const again = await reopen('0113');
@@ -88,8 +91,10 @@ for (const failure of ['stall', 'stall-body', 'redirect', undefined, stock('genA
 
 // Expired sign-in, stalls and a half-deployed core are rejected without touching A.
 const metaB = network.get('data/meta.json');
-network.set('data/meta.json', 'redirect');
-await assert.rejects(fetchCore(shown, quick), /redirected/);
+for(const denial of ['redirect','opaque','denied']) {
+  network.set('data/meta.json',denial);
+  await assert.rejects(fetchCore(shown,quick),{code:'auth'});
+}
 for (const stall of ['stall', 'stall-body']) {
   network.set('data/meta.json', stall);
   await assert.rejects(fetchCore(shown, quick), /request timed out/);

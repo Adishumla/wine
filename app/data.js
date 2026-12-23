@@ -32,9 +32,12 @@ async function within(operation, ms, message, cancel = () => {}) {
 async function getJSON(path, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
   return within(async () => {
-    const r = await fetch(path, { cache: 'no-cache', credentials: 'same-origin', signal: controller.signal });
-    // In particular, never accept or save the Access sign-in page as application data.
-    if (!r.ok || r.redirected) throw new Error(`${path}: HTTP ${r.status}${r.redirected ? ' (redirected)' : ''}`);
+    const r = await fetch(path, { cache: 'no-cache', credentials: 'same-origin', redirect:'manual', signal: controller.signal });
+    // A redirect/denial is not a network outage. The app must hide locally saved data until authorized again.
+    if (r.redirected || r.type==='opaqueredirect' || (r.status>=300 && r.status<400) || r.status===401 || r.status===403) {
+      throw Object.assign(new Error(`${path}: sign-in required (redirected or denied)`),{code:'auth'});
+    }
+    if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
     return r.json();
   }, timeoutMs, `${path}: request timed out`, () => controller.abort());
 }
@@ -134,6 +137,7 @@ async function load(snap, entry, { requestTimeoutMs, cacheTimeoutMs } = {}) {
   try {
     return await network();
   } catch (error) {
+    if (error.code==='auth') throw error;
     const saved = await fromDisk(snap, entry, cacheTimeoutMs);
     if (saved) return saved;
     throw error;
@@ -209,6 +213,8 @@ export async function complete(snap, needed, options) {
     if (!missing.length) return true;
     const results = await Promise.allSettled(missing.map(id => loadStore(snap, id, options)));
     const wanted = new Set(needed(snap).map(String));
+    const denied=results.find(r=>r.status==='rejected'&&r.reason?.code==='auth');
+    if (denied) throw denied.reason;
     if (results.some((r, k) => r.status === 'rejected' && wanted.has(missing[k]))) return false;
   }
 }

@@ -46,7 +46,8 @@ async function networkFirst(request, cacheName, key) {
       await (await caches.open(cacheName)).put(key, r.clone());
       return r;
     }
-    return (await fromCache(cacheName, key)) ?? r; // e.g. signed out: saved data if there is any
+    if (r.redirected || r.type==='opaqueredirect' || r.status===401 || r.status===403 || (r.status>=300&&r.status<400)) return r;
+    return (await fromCache(cacheName, key)) ?? r;
   } catch (err) {
     const saved = await fromCache(cacheName, key);
     if (saved) return saved;
