@@ -3,7 +3,7 @@
 
 import { loadAll, loadStore, loadSidecar, norm, status } from './data.js';
 import { VList } from './vlist.js';
-import { assessCatalogue, inFyndScope, launchPhase, marketClock } from './fynd.js';
+import { assessCatalogue, inFyndScope, launchPhase, marketClock, readSidecar } from './fynd.js';
 import { alternatives, tasteFit, wineKey } from './buy.js';
 import { explainRank, researchedNote } from './fynd-notes.js';
 
@@ -42,6 +42,9 @@ const S = { wines: [], stores: [], meta: {}, storeId: null, items: [], orders: {
   favs: new Set(store.get('favs') || []) };
 S.fyndScope = 'all';
 S.fyndRank = [];
+S.fyndBase = new Map(); // evidence before this phone's reports are applied
+S.fyndLeads = new Map(); // unrated wine -> producer evidence, from the nightly sidecar only
+S.exploreLane = 'all';
 S.fyndEvidence = new Map();
 const FYNDS = ['all', 'shelf', 'upcoming', 'explore'];
 S.taste = store.get('taste.v1') || {};
@@ -184,9 +187,32 @@ function passes(it, f, toks) {
   return !toks.length || toks.every(t => w.hay.includes(t));
 }
 
-function refreshFynd(rows) {
-  S.fyndEvidence = rows ? new Map(S.wines.map(w => [w, rows[wineKey(w)]])) : assessCatalogue(S.wines, yearNow());
+const DISPUTED = { state:'unscored', reason:'This match is reported and waiting for a check' };
+
+function refreshFynd(saved) {
+  if (saved) {
+    S.fyndBase = saved.evidence;
+    S.fyndLeads = saved.leads;
+  } else {
+    // Score the catalogue as published, so reporting or undoing a match never needs a second full run.
+    const published = S.wines.map(w => w.saved ? { ...w, ...w.saved } : w);
+    const scored = assessCatalogue(published, yearNow());
+    S.fyndBase = new Map(S.wines.map((w,i) => [w, scored.get(published[i])]));
+    S.fyndLeads = new Map();
+  }
   S.fyndReady = true;
+  rankFynd();
+}
+
+// A lead must not rest on a match this phone has reported.
+function leadFor(w) {
+  const lead = w.rating == null ? S.fyndLeads.get(w) : null;
+  return lead && !lead.from.some(x => x.saved) ? lead : null;
+}
+
+// Reported wines lose their own evidence at once; as peers they may still count until the nightly update.
+function rankFynd() {
+  S.fyndEvidence = new Map(S.wines.map(w => [w, w.saved ? DISPUTED : S.fyndBase.get(w)]));
   S.fyndRank = [...S.wines].sort((a,b) => {
     const ea = S.fyndEvidence.get(a), eb = S.fyndEvidence.get(b);
     const group = e => e.state === 'promising' ? 0 : e.state === 'ranked' ? 1 : 2;
@@ -197,20 +223,11 @@ function refreshFynd(rows) {
 function ensureFynd() {
   if (!S.catalogReady || S.fyndReady || S.fyndPending) return;
   S.fyndPending = (async () => {
-    let rows = null;
-    if (!S.wines.some(w => w.saved)) {
-      try {
-        const d = await loadSidecar('fynd');
-        const ok = d?.schema === 1 && d.year === yearNow() && d.rows &&
-          S.wines.every(w => {
-            const e = d.rows[wineKey(w)];
-            return e?.state === 'unscored' && typeof e.reason === 'string'
-              || ['ranked','promising'].includes(e?.state) && Number.isFinite(e.edge) && Number.isFinite(e.median);
-          });
-        if (ok && !S.wines.some(w => w.saved)) rows = d.rows;
-      } catch { /* older or offline build: compute locally only when Fynd is opened */ }
-    }
-    if (!S.fyndReady) refreshFynd(rows);
+    let saved = null;
+    try {
+      saved = readSidecar(await loadSidecar('fynd'), S.wines, { generation:S.meta.generation, year:yearNow() });
+    } catch { /* older or offline build: compute locally only when Fynd is opened */ }
+    if (!S.fyndReady) refreshFynd(saved);
   })().catch(() => {
     if (S.f.fynd) $('#summary').textContent = 'Could not load Fynd.';
   }).finally(() => {
@@ -222,16 +239,20 @@ function ensureFynd() {
 function* fyndItems(filters, toks) {
   const local = S.shelfItems;
   const explore = S.fyndScope === 'explore';
-  const examples = explore ? tasteExamples() : [];
+  const leadsOnly = explore && S.exploreLane === 'leads';
+  const examples = explore && !leadsOnly ? tasteExamples() : []; // leads are never ordered by taste
   const matches = explore ? [] : null;
   for (const w of S.fyndRank) {
     if (!passes({w}, filters, toks)) continue; // filter before constructing visible rows
     if (explore && (w.rating != null || S.taste[wineKey(w)])) continue;
+    const lead = leadsOnly ? leadFor(w) : null;
+    if (leadsOnly && !lead) continue;
     const it = local.get(w.i);
     if (!inFyndScope(S.fyndScope, w, it, clock)) continue;
     const row = { ...(it || {w, stock:null, shelf:null, order:w.assortment === 'Ordervaror'}),
       fynd:true, elsewhere:!it || !!it.order };
     if (!explore) { yield row; continue; }
+    row.lead = lead;
     row.taste = examples.length ? tasteFit(w, examples, yearNow()) : null;
     matches.push(row);
   }
@@ -265,11 +286,15 @@ function apply({ keepScroll = false } = {}) {
   $('#summary').textContent = f.fynd ? `${wineCount} · ${nf.format(evaluated)} ranked`
     : S.storeId ? `${wineCount} · ${nf.format(rated)} rated` : '';
   $('#fynd-note').hidden = !f.fynd;
-  $('#fynd-note').textContent = S.fyndScope === 'explore'
+  $('#fynd-note').textContent = S.fyndScope === 'explore' && S.exploreLane === 'leads'
+    ? 'Unrated wines whose listed producer has at least three other rated wines that score above similar bottles. This is a lead to investigate, not a producer identity verification, rating or Fynd pick. Listed by name.'
+    : S.fyndScope === 'explore'
     ? 'Unrated bottles, not quality picks. Mark a wine Would buy again to see similar styles first. Taste stays on this device.'
     : 'Fynd compares the whole catalogue. Promising value means better rated than similar wines at a similar price. Ratings may span vintages; wines without enough evidence are listed but not ranked.';
   $('#empty').hidden = out.length > 0 || (!S.storeId && !f.fynd);
-  $('#empty-text').textContent = f.fynd && S.fyndScope === 'shelf'
+  $('#empty-text').textContent = f.fynd && S.fyndScope === 'explore' && S.exploreLane === 'leads'
+    ? 'No producer leads match. They come from the nightly update and may be unavailable offline.'
+    : f.fynd && S.fyndScope === 'shelf'
     ? 'No confirmed shelf matches in the latest store snapshot.' : 'No wines match.';
   const freshness = $('#fresh');
   freshness.hidden = f.fynd && S.fyndScope !== 'shelf';
@@ -310,6 +335,9 @@ function syncControls() {
   $('#quick').hidden = S.f.fynd;
   $('#buy-today').setAttribute('aria-pressed',String(S.f.fynd && S.fyndScope === 'shelf'));
   const explore = S.f.fynd && S.fyndScope === 'explore';
+  $('#explore-lanes').hidden = !explore;
+  for (const b of document.querySelectorAll('[data-explore-lane]'))
+    b.setAttribute('aria-pressed', String(b.dataset.exploreLane === S.exploreLane));
   for (const key of ['rating','count']) $('#'+key).closest('label').hidden = explore;
   $('button[data-key=rated]').hidden = explore;
   $('#sort').closest('label').hidden = S.f.fynd;
@@ -358,6 +386,13 @@ $('#fynd-scopes').addEventListener('click', e => {
   if (!b || !FYNDS.includes(b.dataset.fyndScope)) return;
   S.fyndScope = b.dataset.fyndScope;
   if (S.fyndScope === 'shelf' && !S.storeId) $('#store-btn').click();
+  apply();
+});
+
+$('#explore-lanes').addEventListener('click', e => {
+  const b = e.target.closest('[data-explore-lane]');
+  if (!b) return;
+  S.exploreLane = b.dataset.exploreLane;
   apply();
 });
 
@@ -413,7 +448,7 @@ const list = new VList($('#list'), ROW_H, () => {
   f.n.textContent = w.name;
   f.t.textContent = w.thin || '';
   const e = it.fynd ? S.fyndEvidence.get(w) : null;
-  const hint = it.taste ? 'Matches your taste' : e?.state === 'promising' ? 'Promising value' : e?.state === 'unscored' ? 'Not enough evidence' : '';
+  const hint = it.lead ? 'Producer lead, unrated' : it.taste ? 'Matches your taste' : e?.state === 'promising' ? 'Promising value' : e?.state === 'unscored' ? 'Not enough evidence' : '';
   f.sub.textContent = [w.prod, w.vint, hint || w.country].filter(Boolean).join(' · ');
   f.stock.className = `stock ${stockClass(it)}`;
   f.st.textContent = stockText(it);
@@ -474,7 +509,7 @@ $('#detail').addEventListener('click', e => {
   } else return;
   saveReports();
   S.orders = {};
-  if (S.fyndReady) refreshFynd();
+  if (S.fyndReady) rankFynd();
   apply({ keepScroll: true });
   openDetail(it);
 });
@@ -707,7 +742,8 @@ function openDetail(it) {
   const w = it.w;
   const here = it.fynd && it.elsewhere && !it.order ? 'Catalogue' : storeName(S.storeId);
   const evidence = S.fyndEvidence.get(w);
-  const explanation = explainRank(w,evidence), note = researchedNote(w,today);
+  const explanation = explainRank(w,evidence), note = researchedNote(w,today), lead = leadFor(w);
+  const disputedPeers = !!evidence && evidence.state !== 'unscored' && S.wines.some(x => x.saved);
   const picked = alternatives(w,S.items,{year:yearNow(),maxPrice:S.f.price,
     onShelf:(other,row) => inFyndScope('shelf',other,row,clock), evidence:other => S.fyndEvidence.get(other)});
   const cheaper = picked.find(x => x.it.w.price < w.price);
@@ -716,7 +752,7 @@ function openDetail(it) {
   const facts = [
     ['Country', w.country], ['Region', w.region], ['Grapes', w.grapes.join(', ')], ['Style', w.style],
     ['Listed vintage', w.vint], ['Volume', w.vol && volume(w.vol)], ['Alcohol', w.abv != null && `${nf1.format(w.abv)} %`],
-    ['Sugar', w.sugar != null && `${nf1.format(w.sugar * 10)} g/l`], ['Packaging', w.packaging],
+    ['Sugar', w.sugar > 0 && `${nf1.format(w.sugar * 10)} g/l`], ['Packaging', w.packaging],
     ['Assortment', w.assortment], ['Organic', w.organic && 'Yes'], ['Launched', date(w.launched)],
     ['Article no.', w.art], ['Stores', w.stores && `Carried by ${nf.format(w.stores)} stores`],
   ].filter(([, v]) => v);
@@ -743,7 +779,10 @@ function openDetail(it) {
       ${ratingCard(w)}
     </div>
     ${explanation ? `<section class="note"><strong>${esc(explanation.title)}</strong> · ${esc(explanation.text)}
-      ${explanation.caveat ? `<p class="meta">${esc(explanation.caveat)}</p>` : ''}</section>` : ''}
+      ${explanation.caveat ? `<p class="meta">${esc(explanation.caveat)}</p>` : ''}
+      ${disputedPeers ? '<p class="meta">A match you reported may still count among these peers until the nightly update.</p>' : ''}</section>` : ''}
+    ${lead ? `<section class="note"><strong>Producer lead, unrated</strong> · ${lead.above} of ${lead.of} comparable rated wines listed under ${esc(w.prod)} score above similar bottles at similar prices.
+      <p class="meta">Compared: ${esc(lead.from.slice(0,5).map(x => x.title || x.name).join(', '))}${lead.of > 5 ? ' and others' : ''}. The listed name may be an importer, and their ratings may span vintages. This wine has no rating of its own, and this is not a Fynd pick.</p></section>` : ''}
     ${note ? `<section class="note"><strong>Research note · ${esc(note.vintage)}</strong>
       <p>${esc(note.text)}</p><p class="meta"><a href="${esc(note.url)}" target="_blank" rel="noopener">${esc(note.source)}</a>
       · Checked ${esc(date(note.checked))}. Not a stock check.</p></section>` : ''}
