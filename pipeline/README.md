@@ -45,7 +45,7 @@ Tracked files hold ids, verdicts and dates only, never Vivino names or ratings.
 
 Every response is cached in `data/cache/`. Algolia queries are reused indefinitely (a due re-search takes responses under a day old), the stores' assortments and stock for 12 hours. Re-matching after a change to `matching.py` costs no network for queries already asked.
 
-Tests (no network): `python -m pipeline.tests.test_pipeline`, `test_assortment`, `test_ratings`, `test_logs`, `test_matching`, `test_net`, `test_photos`, `test_orders`, `test_worklist`. `tests/mock.py` is the shared mocked Systembolaget (five stores), Algolia and api.vivino.com. `test_logs` feeds canary Vivino names, ratings and keys through every step and error path and fails if any reaches the output: the nightly's logs are public.
+Tests (no network): `python -m pipeline.tests.test_pipeline`, `test_assortment`, `test_ratings`, `test_logs`, `test_matching`, `test_net`, `test_photos`, `test_orders`, `test_worklist`, `test_peers`. `tests/mock.py` is the shared mocked Systembolaget (five stores), Algolia and api.vivino.com. `test_logs` feeds canary Vivino names, ratings and keys through every step and error path and fails if any reaches the output: the nightly's logs are public.
 
 ## Review queue order
 
@@ -79,3 +79,6 @@ The weights are judgement, not fitted. To evaluate them offline, once about 100 
 ## Nightly and the public repo
 
 The nightly (`public/.github/workflows/nightly.yml`) runs in the public code repo `Adishumla/wine`, which `tools/publish.py` fills from committed files here (a whitelist, checked for Vivino ids, keys, hosts and local paths). It checks out `state/` from this repo with a deploy key and commits it back, so `state/matches.csv` has two writers: pull before matching, labelling or editing overrides here, and don't push `state/` while a run is going. Match evidence for wines matched on GitHub stays in its encrypted cache; run `match` here before auditing them.
+
+
+For offline peer-prior evaluation, run `python -m pipeline.evaluate_peers` on an existing, locally protected built catalogue. It excludes the held-out wine group, emits coarse aggregate peer prediction errors separately from full-rank diagnostics, and writes nothing. Pooled community ratings are not independent exact-vintage quality labels.

@@ -70,7 +70,7 @@ jobs:
 
       - name: Offline tests (mock data only)
         run: |
-          for t in test_matching test_net test_assortment test_pipeline test_ratings test_logs test_photos test_orders test_worklist; do
+          for t in test_matching test_net test_assortment test_pipeline test_ratings test_logs test_photos test_orders test_worklist test_peers; do
             python -m pipeline.tests.$t > "$RUNNER_TEMP/$t.log" 2>&1 || { cat "$RUNNER_TEMP/$t.log"; echo "::error::$t failed"; exit 1; }
           done
 

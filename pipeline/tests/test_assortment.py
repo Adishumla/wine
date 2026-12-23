@@ -286,8 +286,11 @@ def test_build_offline() -> None:
     w = json.loads((app / "wines.json").read_text())
     rows = {r["id"]: expand(r) for r in w["wines"]}
     assert len(rows) == len(out()["wines"]) and "30015" not in rows
+    # The only rated wine: nothing to compare it with, so the constant prior and no value.
     assert rows["10000"]["rat"] == 4.1 and rows["10000"]["adj"] == round((500 * 4.1 + 100 * 3.9) / 600, 3)
+    assert "val" not in rows["10000"]
     assert rows["10002"]["rat"] is None and rows["10002"]["band"] == "review"  # not confirmed: no rating
+    assert rows["10002"]["adj"] is None
     assert rows["10004"]["band"] == "" and rows["10000"]["ns"] == 4
     hansa_file = json.loads((app / "avail" / "1208.json").read_text())
     hansa = hansa_file["rows"]
@@ -309,17 +312,18 @@ def test_build_offline() -> None:
 
 
 def test_value() -> None:
-    from pipeline.build import values
-    def wine(ty, price, adj, vol=750):
-        return {"ty": ty, "price": price, "vol": vol, "adj": adj}
-    ws = [wine(0, 100 + i, 3.8 + i / 100) for i in range(7)]  # 100-106 kr, adj 3.80-3.86
-    ws += [wine(0, 400, 4.5), wine(1, 100, 4.9), wine(0, 102, None), wine(0, 206, 4.0, vol=1500)]
+    from pipeline.build import adjusted, values
+    def wine(viv, ty, price, rat, vol=750):
+        return {"viv": viv, "ty": ty, "price": price, "vol": vol, "rat": rat, "cnt": 1000 if rat else None}
+    ws = [wine(i + 1, 0, 100 + i, 3.8 + i / 100) for i in range(7)]  # 100-106 kr, rated 3.80-3.86
+    ws += [wine(11, 0, 400, 4.5), wine(12, 1, 100, 4.9), wine(13, 0, 102, None), wine(14, 0, 206, 4.0, vol=1500)]
     values(ws)
-    # Peers of each: those seven plus the magnum (103 kr per 75 cl, adj 4.0): median (3.83 + 3.84) / 2 = 3.835.
-    assert ws[0]["val"] == round(3.80 - 3.835, 3) and ws[6]["val"] == round(3.86 - 3.835, 3)
+    # Each is compared with the other six: medians 3.835 and 3.825, and 1000 of 1100 parts its own rating.
+    assert ws[0]["val"] == -0.032 and ws[6]["val"] == 0.032
     assert "val" not in ws[7] and "val" not in ws[8]  # no peers in its price band / its type
-    assert "val" not in ws[9]  # unrated
-    assert ws[10]["val"] == round(4.0 - 3.835, 3)  # a magnum is compared per 75 cl (103 kr)
+    assert ws[7]["adj"] == adjusted(4.5, 1000, 3.835)  # steadied by its type (the seven and the magnum) all the same
+    assert "val" not in ws[9] and ws[9]["adj"] is None  # unrated
+    assert "val" not in ws[10]  # a magnum isn't compared with bottles, though it costs 103 kr per 75 cl
 
 
 if __name__ == "__main__":
