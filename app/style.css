@@ -99,7 +99,7 @@ input[type="search"]:focus { border-color: var(--accent); }
   display: flex; justify-content: space-between; gap: 12px;
   padding: 0 16px 8px; color: var(--muted); font-size: 13px;
 }
-.fresh { white-space: nowrap; }
+.fresh { text-align: right; }
 
 /* ---------- list */
 
@@ -200,6 +200,8 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
 .ys { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
 .ys .v { text-align: right; color: var(--muted); }
 .ys .v.ok { color: var(--ok); } .ys .v.soon { color: var(--soon); }
+.ys small { display: block; color: var(--muted); font-size: 12px; }
+.near .compare-btn { width: 100%; margin: 0; }
 .meta { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
 
 .kind { margin: 0; color: var(--muted); font-size: 13px; }

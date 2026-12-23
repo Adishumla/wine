@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 const source = await readFile(new URL('../../app/fynd.js', import.meta.url), 'utf8');
-const { assessCatalogue, inFyndScope, marketClock, launchPhase } = await import('data:text/javascript,' + encodeURIComponent(source));
+const { assessCatalogue, inFyndScope, marketClock, launchPhase, restoreFyndScope, restoreExploreLane } = await import('data:text/javascript,' + encodeURIComponent(source));
 
 const wine = (id, diff={}) => ({art: String(id), viv:id, prod:'Producer '+id, title:'Wine '+id,
   price:199, vol:750, packaging:'Glass bottle', rating:3.8, count:150, sugar:.2, type:'Red',
@@ -43,4 +43,9 @@ assert.equal(inFyndScope('shelf', timed, {stock:3}, before), false);
 assert.equal(inFyndScope('upcoming', timed, null, after), false);
 assert.equal(inFyndScope('shelf', timed, {stock:3}, after), true);
 assert.equal(marketClock(Date.parse('2026-12-17T23:20:00Z')).today, '2026-12-18');
+for(const scope of ['all','shelf','upcoming','explore']) assert.equal(restoreFyndScope(scope),scope);
+assert.equal(restoreFyndScope(null),'all');
+assert.equal(restoreFyndScope('invalid'),'all');
+assert.equal(restoreExploreLane('leads'),'leads');
+assert.equal(restoreExploreLane(null),'all');
 console.log('Full-catalog Fynd scoring and scope tests passed');

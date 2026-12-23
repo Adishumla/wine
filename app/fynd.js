@@ -148,6 +148,10 @@ export function readSidecar(d, wines, { generation, year }) {
   return { evidence, leads };
 }
 
+export const FYNDS = ['all','shelf','upcoming','explore'];
+export const restoreFyndScope = scope => FYNDS.includes(scope) ? scope : 'all';
+export const restoreExploreLane = lane => lane === 'leads' ? 'leads' : 'all';
+
 const swedishDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Stockholm' });
 
 export function marketClock(now = Date.now()) {

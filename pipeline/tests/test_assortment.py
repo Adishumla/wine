@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import json
+from datetime import datetime
 from unittest.mock import patch
 
 from pipeline.tests.mock import BY_ID, DATA, FAST_A, LOCAL, STATE, TEMP, calls, fresh, ids, knobs, reset_knobs  # noqa: I001
@@ -301,14 +302,24 @@ def test_build_offline() -> None:
     stores = {s["id"]: s for s in directory["stores"]}
     assert set(stores) == {"1208", "0102", "0615", "0311", "0400"} and not (app / "avail" / "0999.json").exists()
     assert stores["0102"].get("stale") and not stores["1208"].get("stale") and stores["1208"]["wines"] == len(hansa)
-    assert stores["0615"]["name"] == "Storgatan 1" and stores["1208"]["town"] == "Malmö" and stores["1208"]["chk"]
+    assert stores["0615"]["name"] == "Storgatan 1" and stores["1208"]["town"] == "Malmö"
     meta = json.loads((app / "meta.json").read_text())
+    for text, ts in ((stores["1208"]["chk"], out()["stores"]["1208"]["checked_at"]),
+                     (stores["0102"]["chk"], out()["stores"]["0102"]["checked_at"]),  # stale: its own, older check
+                     (meta["stock_checked_at"], out()["fetched_at"])):
+        assert text.endswith("Z") and abs(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() - ts) <= 1
     assert meta["stores_stale"] == 1 and meta["wines"] == len(rows) and "source_store" not in meta
     assert hansa_file["store"] == "1208" and len(meta["generation"]) == 32
     assert all(f["schema"] == 2 and f["generation"] == meta["generation"] for f in (hansa_file, directory, w))
     with (STATE / "matches.csv").open(newline="") as f:
         assert "4.1" not in f.read()  # tracked state holds no ratings
     assert list(csv.reader((STATE / "matches.csv").open()))[0][0] == "article"
+
+
+def test_check_times_are_utc() -> None:
+    from pipeline.build import _utc
+    assert _utc(1798027200) == "2026-12-23T12:00:00Z"  # whatever zone the build machine is in
+    assert _utc(None) is None
 
 
 def test_value() -> None:

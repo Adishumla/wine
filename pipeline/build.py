@@ -14,7 +14,7 @@ Outputs (gitignored, they hold Vivino ratings):
   store (tens of kB), not all of them. Stock null = in the store's assortment but no stock row yet (upcoming
   launches, order-only wines not delivered). avail/orders.json: every wine in the order-only range, the
   store picker's "Order only" (no stock or shelf: ordered to any store).
-- stores.json: id, name, town, address, position, wine count, and the date its list was checked; "stale" when
+- stores.json: id, name, town, address, position, wine count, and when its list was checked (ISO 8601, UTC); "stale" when
   the last fetch didn't add up and the store kept its previous list, "partial" when there was no previous list
   and today's is known to be incomplete.
 - meta.json: schema and generation shared by all files, build time, counts, stock/rating dates, and where "Wrong match?" files its
@@ -164,7 +164,7 @@ def build() -> dict:
                "town": (s.get("city") or "").title(), "address": s.get("address"),
                "lat": (s.get("position") or {}).get("latitude"), "lng": (s.get("position") or {}).get("longitude"),
                "wines": len(avail.get(str(s["siteId"]), [])),
-               "chk": _day(lists.get(str(s["siteId"]), {}).get("checked_at")),
+               "chk": _utc(lists.get(str(s["siteId"]), {}).get("checked_at")),
                **_flags(lists.get(str(s["siteId"]), {}).get("status"))}
               for s in src["store_info"] if s.get("isActive", True)]
     values(wines, looks["packaging"].values)
@@ -176,9 +176,9 @@ def build() -> dict:
             "wines": len(wines), "rated": len(rated), "bands": dict(bands), "stores": len(stores),
             "stores_with_wines": sum(1 for s in stores if s["wines"]),
             "stores_stale": sum(1 for s in stores if s.get("stale") or s.get("partial")),
-            "stock_checked_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(src["fetched_at"])),
+            "stock_checked_at": _utc(src["fetched_at"]),
             "orders": {"wines": len(avail["orders"]), "in_no_store": sum(1 for w in wines if not w["ns"]),
-                       "checked_at": _day(load_json(orders.OUT)["fetched_at"])} if order_range else None,
+                       "checked_at": _utc(load_json(orders.OUT)["fetched_at"])} if order_range else None,
             "ratings_checked": [checked[0], checked[-1]] if checked else None,
             "matcher_version": next(iter(matches.values()), {}).get("matcher_version"),
             "issues": issues_url(),
@@ -214,5 +214,6 @@ def _flags(status: str | None) -> dict:
     return {"stale": True} if status == "stale" else {"partial": True} if status == "incomplete" else {}
 
 
-def _day(ts: float | None) -> str | None:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else None
+def _utc(ts: float | None) -> str | None:
+    """An unambiguous check time: the app only trusts stock whose time carries a zone."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)) if ts else None
